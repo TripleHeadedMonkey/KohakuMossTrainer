@@ -1,5 +1,6 @@
-# KohakuMoss
+# THM KohakuMossTrainer
 
+This is the compatible native runtime fork for [THM Kohaku Toolkit](https://github.com/TripleHeadedMonkey/THM-Kohaku-Toolkit), based on [KohakuBlueleaf’s KohakuMossTrainer](https://github.com/KohakuBlueleaf/KohakuMossTrainer). See [THM runtime and code-only setup](THM_RUNTIME.md). For the Toolkit, use the exact fork revision selected by its runtime lock.
 A finetuning framework for [MOSS-Image](https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base)
 (MOSS-Image-Base / -SFT): every LyCORIS algorithm and full finetune on text-image data at
 native resolutions, plus inference, on Windows and Linux, from 6 GB cards to multi-GPU
@@ -56,7 +57,7 @@ development with C++"); for sm70 / sm75 the CUDA toolkit (`nvcc`).
 Windows (PowerShell):
 
 ```powershell
-git clone https://github.com/KohakuBlueleaf/KohakuMossTrainer; cd KohakuMossTrainer
+git clone https://github.com/TripleHeadedMonkey/KohakuMossTrainer; cd KohakuMossTrainer
 powershell -ExecutionPolicy Bypass -File scripts\install\install.ps1
 Set-ExecutionPolicy -Scope CurrentUser RemoteSigned   # once per user, so Activate.ps1 may run
 .venv\Scripts\Activate.ps1                            # in cmd: .venv\Scripts\activate.bat
@@ -65,7 +66,7 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned   # once per user, so Activa
 Linux:
 
 ```bash
-git clone https://github.com/KohakuBlueleaf/KohakuMossTrainer && cd KohakuMossTrainer
+git clone https://github.com/TripleHeadedMonkey/KohakuMossTrainer && cd KohakuMossTrainer
 bash scripts/install/install.sh
 source .venv/bin/activate
 ```
@@ -77,7 +78,7 @@ the package:
 ```bash
 uv venv -p 3.12
 uv pip install "torch>=2.13,<2.15" torchvision --index-url https://download.pytorch.org/whl/cu130
-uv pip install "kohakumoss[cuda]" "torch>=2.13,<2.15" --extra-index-url https://download.pytorch.org/whl/cu130 --index-strategy unsafe-best-match
+uv pip install -e ".[cuda]" "torch>=2.13,<2.15" --extra-index-url https://download.pytorch.org/whl/cu130 --index-strategy unsafe-best-match
 ```
 
 Intel Arc, Google Colab, the extras and the Triton / TileLang toolchains:
