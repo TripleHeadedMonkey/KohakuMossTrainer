@@ -14,14 +14,14 @@ default extra (`cuda` or `xpu`), then runs `kohakumoss-doctor`.
 ## From a clone
 
 ```bash
-git clone https://github.com/KohakuBlueleaf/KohakuMossTrainer && cd KohakuMossTrainer
+git clone https://github.com/TripleHeadedMonkey/KohakuMossTrainer && cd KohakuMossTrainer
 ```
 
 | platform | command |
 | --- | --- |
 | Linux | `bash scripts/install/install.sh` |
 | Windows | `powershell -ExecutionPolicy Bypass -File scripts\install\install.ps1` |
-| Google Colab | `!git clone https://github.com/KohakuBlueleaf/KohakuMossTrainer /content/KohakuMossTrainer && python /content/KohakuMossTrainer/scripts/colab/setup.py` |
+| Google Colab | `!git clone https://github.com/TripleHeadedMonkey/KohakuMossTrainer /content/KohakuMossTrainer && python /content/KohakuMossTrainer/scripts/colab/setup.py` |
 
 The helper installs the clone editable; the manual steps below with `-e ".[cuda]"` do the
 same.
@@ -79,7 +79,7 @@ that index as an extra index so the torch build stays:
 ```bash
 uv venv -p 3.12
 uv pip install "torch>=2.13,<2.15" torchvision --index-url https://download.pytorch.org/whl/cu130
-uv pip install "kohakumoss[cuda]" "torch>=2.13,<2.15" --extra-index-url https://download.pytorch.org/whl/cu130 --index-strategy unsafe-best-match
+uv pip install -e ".[cuda]" "torch>=2.13,<2.15" --extra-index-url https://download.pytorch.org/whl/cu130 --index-strategy unsafe-best-match
 ```
 
 - From a clone, replace `"kohakumoss[cuda]"` with `-e ".[cuda]"`.
