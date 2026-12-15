@@ -460,3 +460,9 @@ follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 The [KohakuMoss License 1.0](LICENSE): the Apache License 2.0 with one additional term. A
 derivative work, package, product or service built on KohakuMoss must include "Kohaku" in
 its name. Models, adapters and images you train or generate with it are not affected.
+
+## Cloud deployment
+
+[Sign up for Runpod via THM](https://runpod.io?ref=89cf2uc8). This is a referral link: THM may receive a reward if you sign up and make qualifying purchases. The referral is optional and separate from deploying the template.
+
+The Runpod template is not live yet. See the [cloud preview setup](https://github.com/TripleHeadedMonkey/THM-Kohaku-Toolkit/tree/cloud/runpod-preview/cloud) for status.
