@@ -7,7 +7,7 @@ end-to-end before opening an issue or PR.
 English. Python source and printed messages are ASCII-only (Windows consoles with a
 non-UTF-8 code page fail on non-ASCII text).
 
-Issues: https://github.com/KohakuBlueleaf/KohakuMossTrainer/issues. The templates live in
+Issues for this fork: https://github.com/TripleHeadedMonkey/KohakuMossTrainer/issues. The templates live in
 [`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/). For a bug, include the run's full log,
 its generated `config.py` and the output of `kohakumoss-doctor`.
 
@@ -43,7 +43,7 @@ on, the linked issue, and any skipped check with its reason.
 ## Setup
 
 ```bash
-git clone https://github.com/KohakuBlueleaf/KohakuMossTrainer && cd KohakuMossTrainer
+git clone https://github.com/TripleHeadedMonkey/KohakuMossTrainer && cd KohakuMossTrainer
 uv pip install -e ".[cuda,dev]"          # or ".[xpu,dev]"
 uv pip install -e scripts/bench/matrix   # the bench matrix dev package, if you touch it
 ```
