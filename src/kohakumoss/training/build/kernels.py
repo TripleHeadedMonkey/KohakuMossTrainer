@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """The run's kernel prewarm actions, bound at build time under TUNE="table" ("off"
 binds none, nothing is timed): the backbone prewarm before step 0 (`ModelPrewarm` over
 the run's weightless twin), the adapter autotuned-op prewarm, and the online text
@@ -121,7 +122,7 @@ def attach_text_prewarm(k: dict, built, dataset=None) -> None:
     accelerator tunes its ops right before its first pass; `dataset` gives the longest
     caption estimate."""
     te = built.text_encoder
-    if not tunes(k) or te is None or k["TEXT_CACHE"] == "offline":
+    if not tunes(k) or te is None or k["TEXT_CACHE"] == "offline" or k.get('TRAIN_QWEN_TEXT', False):
         return
     if te.device.type == "cpu":
         return

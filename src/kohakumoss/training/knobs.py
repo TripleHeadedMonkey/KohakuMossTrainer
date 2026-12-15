@@ -1,7 +1,9 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Train-script knobs: collection from globals and validation into one SystemExit. The
 area checks live in `training.checks`; this module holds the knob set, the choices,
 the precision and memory-plan checks and `check`."""
 
+import math
 import torch
 
 from kohakumoss.adapters.build.config import config_from_knobs
@@ -69,6 +71,8 @@ KNOWN = frozenset(
     """WEIGHTS VARIANT ARCH_OVERRIDES TRANSFORMER TEXT_ENCODER TEXT_DEVICE TEXT_ENCODE VAE
     VAE_ENCODE VAE_DTYPE ENCODE_DEVICES ENCODE_DEPTH ENCODE_CHUNK TRAIN_TEXT_REFINER DATASETS
     RESOLUTION_MODE TARGET_AREA SIZE_STEP ASPECT_RANGE UPSCALE MAX_TOKENS BATCH_SIZE
+    RESOLUTION_SCHEDULE KANDINSKY_UPSCALE KANDINSKY_MODEL KANDINSKY_REVISION KANDINSKY_CREATIVITY KANDINSKY_PYTHON KANDINSKY_WEIGHTS
+    CAPTION_PRIORITY_SCHEDULE CAPTION_PRIORITY_TRIGGER
     CAPTION TEXT_DROP LATENT_CACHE TEXT_CACHE CACHE_DTYPE CACHE_DIR CAPTION_VARIANTS FLIP
     NUM_WORKERS SEED ALGO PRESET DIM ALPHA ALGO_KWARGS DORA DORA_DETACH DROPOUT
     ADAPTER_MODE TRAIN_NORMS TIMESTEP TIMESTEP_KWARGS LOSS LOSS_KWARGS OPTIMIZER LR
@@ -87,12 +91,19 @@ KNOWN = frozenset(
     SAMPLE_NEGATIVE PROJECT LORAPLUS_RATIO BATCHING OVERLONG MAX_SAMPLES TOKEN_BUDGET
     CROP PLANNER_KWARGS LATENT_ENCODER_ID LATENT_DRAW
     TEXT_ENCODER_ID BACKGROUND RESAMPLE TEXT_CHARS_PER_TOKEN TEXT_OVERHEAD_TOKENS
-    MAX_TEXT_TOKENS PREFETCH PIN_MEMORY NONFINITE_PATIENCE DATA_RESCAN
+    MAX_TEXT_TOKENS TEXT_MAX_LENGTH PREFETCH PIN_MEMORY NONFINITE_PATIENCE DATA_RESCAN
     DATA_SCAN_WORKERS DATA_WAIT DATA_BALANCE CONCENTRATION_LOSS STREAM_LOSS STREAM_LOSS_PROBE
     METRICS_LEVEL STEP_SYNC
     SAMPLE_BATCH SAMPLE_COLUMNS SAMPLE_AT_START
     INIT_FROM WD_TARGET TEACHER TEACHER_PRECISION TEACHER_STREAM DISTILL_WEIGHT
-    DISTILL_WEIGHTING HARD_WEIGHT OUTLIER_DECAY""".split()
+    DISTILL_WEIGHTING HARD_WEIGHT OUTLIER_DECAY
+    PLATO_KEY PLATO_CONFIG
+    POSITIVE_CONTRAST_ENABLED POSITIVE_CONTRAST POSITIVE_CONTRAST_BLEND
+    POSITIVE_CONTRAST_BLEND_LEFT POSITIVE_CONTRAST_BLEND_RIGHT
+    SDA_ENABLED SDA_ANCHOR_WEIGHT SDA_DIVERSITY_WEIGHT SDA_HUBER_DELTA SDA_POOL_KERNEL SDA_SKIP_THRESHOLD
+    BLANK_PRESERVE_WEIGHT TRAIN_QWEN_TEXT QWEN_TEXT_ONLY QWEN_TEXT_ALGO QWEN_TEXT_RANK QWEN_TEXT_ALPHA QWEN_TEXT_LR EDIT_TRAINING EDIT_SAMPLE_IMAGES FIXED_IMAGE_NOISE STATIC_NOISE_FILE STATIC_NOISE_FIT
+    MASKED_TRAINING MASK_FLOOR MASK_PRIOR_WEIGHT ELEMENT_BOOST ELEMENT_BOOST_AREA ELEMENT_BOOST_WEIGHT ELEMENT_BOOST_STEPS_PER_EPOCH ELEMENT_BOOST_DETECTOR_PYTHON
+    CLEAN_END_SHARE CLEAN_END_STEPS_PER_EPOCH DOP_ENABLED DOP_TRIGGER DOP_CLASS DOP_WEIGHT DOP_EVERY""".split()
 )
 CHOICES = {
     "ADAPTER_MODE": ("bypass", "merge"),
@@ -206,7 +217,78 @@ def _device_problems(k: dict) -> list[str]:
 
 def _value_problems(k: dict) -> list[str]:
     """Names, registries and plain value ranges."""
-    p = []
+    from kohakumoss.training.resolution_feature import feature_problems
+    p = feature_problems(k)
+    max_text_length = k.get("TEXT_MAX_LENGTH", 4096)
+    if type(max_text_length) is not int or not 16 <= max_text_length <= 32768:
+        p.append("TEXT_MAX_LENGTH must be an integer between 16 and 32768")
+    priority = k.get('CAPTION_PRIORITY_SCHEDULE', ())
+    if priority:
+        from kohakumoss.training.caption_priority import PrioritySchedule
+        try:
+            parsed = PrioritySchedule(priority)
+            if any(weights['trigger'] for _, weights in parsed.phases) and not k.get('CAPTION_PRIORITY_TRIGGER', '').strip():
+                p.append('Caption priority trigger branch requires CAPTION_PRIORITY_TRIGGER')
+        except (ValueError, TypeError, AttributeError) as exc:
+            p.append(f'Invalid caption priority schedule: {exc}')
+        if k.get('TEXT_CACHE') == 'offline':
+            p.append('Caption priority currently requires an online text encoder (TEXT_CACHE online or off)')
+        if k.get('TRAIN_QWEN_TEXT', False):
+            p.append('Caption priority currently requires a frozen text encoder')
+        if k.get('EDIT_TRAINING', False) or k.get('PARALLEL', 'none') != 'none' or k.get('ENCODE_DEVICES') or k.get('DRIVER', 'native') != 'native':
+            p.append('Caption priority currently requires non-edit native single-device training')
+        if k.get('ALGO') in ('tlora', 'dylora'):
+            p.append('Caption priority currently requires an adapter without per-forward dynamic state')
+        if (k.get('CAPTION') or {}).get('template') != 'nl':
+            p.append('Caption priority requires CAPTION template nl for full-caption token planning')
+        for entry in k.get('DATASETS', []):
+            if entry.get('source') in ('folder', 'kohya') and entry.get('txt_as', 'tags') != 'nl':
+                p.append('Caption priority requires txt_as=nl for folder/kohya text sidecars')
+            if entry.get('caption', {}).get('template', 'nl') != 'nl':
+                p.append('Caption priority requires each dataset caption template to be nl')
+    blank_weight = k.get('BLANK_PRESERVE_WEIGHT', 0.0)
+    if isinstance(blank_weight, bool) or not isinstance(blank_weight, (int, float)) or not math.isfinite(blank_weight) or blank_weight < 0:
+        p.append('BLANK_PRESERVE_WEIGHT must be a finite non-negative number')
+    elif blank_weight > 0:
+        if not k.get('TEACHER'):
+            p.append('BLANK_PRESERVE_WEIGHT requires a frozen TEACHER')
+        if k.get('PARALLEL', 'none') != 'none':
+            p.append('Blank preservation currently supports single-device training only')
+        if k.get('OVERLONG') == 'drop_tokens':
+            p.append('Blank preservation requires full image token grids: OVERLONG cannot be drop_tokens')
+        if k.get('ENCODE_DEVICES'):
+            p.append('Blank preservation currently requires ENCODE_DEVICES to be empty')
+        if k.get('ALGO') == 'tlora':
+            p.append('Blank preservation currently does not support T-LoRA per-token masks')
+    enabled = k.get('SDA_ENABLED', False)
+    if not isinstance(enabled, bool):
+        p.append('SDA_ENABLED must be True or False')
+    if enabled:
+        if not k.get('TEACHER'):
+            p.append('SDA_ENABLED requires TEACHER="weights" or a frozen teacher checkpoint')
+        if k.get('PARALLEL', 'none') != 'none':
+            p.append('SDA currently supports single-device training only')
+        if k.get('OVERLONG') == 'drop_tokens':
+            p.append('SDA requires full image token grids: OVERLONG cannot be drop_tokens')
+    for name, default, lo, hi in (('SDA_ANCHOR_WEIGHT',1.0,0.0,float('inf')),
+                                   ('SDA_DIVERSITY_WEIGHT',0.1,0.0,float('inf')),
+                                   ('SDA_HUBER_DELTA',0.08,1e-12,float('inf')),
+                                   ('SDA_SKIP_THRESHOLD',0.15,0.0,1.0)):
+        value=k.get(name,default)
+        if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or not lo <= value <= hi:
+            p.append(f'{name} must be finite and in [{lo}, {hi}], got {value!r}')
+    pool=k.get('SDA_POOL_KERNEL',8)
+    if isinstance(pool,bool) or not isinstance(pool,int) or pool < 1:
+        p.append('SDA_POOL_KERNEL must be a positive integer')
+    if not isinstance(k.get("POSITIVE_CONTRAST_ENABLED", False), bool):
+        p.append("POSITIVE_CONTRAST_ENABLED must be True or False")
+    for name, default, maximum in (("POSITIVE_CONTRAST", 1.5, 10.0),
+                                    ("POSITIVE_CONTRAST_BLEND", 0.25, 1.0),
+                                    ("POSITIVE_CONTRAST_BLEND_LEFT", 0.15, 1.0),
+                                    ("POSITIVE_CONTRAST_BLEND_RIGHT", 0.35, 1.0)):
+        value = k.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= maximum:
+            p.append(f"{name} must be a finite number from 0 to {maximum}, got {value!r}")
     if k["VARIANT"] not in PRESETS:
         p.append(f"VARIANT={k['VARIANT']!r} not in {sorted(PRESETS)}")
     if not k["WEIGHTS"]:
@@ -273,6 +355,27 @@ def validate(k: dict) -> list[str]:
     k = with_precision(k)
     p = _unknown(k) + _choices(k) + _device_problems(k) + _value_problems(k)
     p += data_problems(DataConfig.from_knobs(k))
+    if k.get('DOP_ENABLED', False):
+        if k.get('TEXT_CACHE') == 'offline':
+            p.append('DOP requires TEXT_CACHE="online" or "off" for replacement captions')
+        if k.get('PARALLEL', 'none') != 'none' or k.get('DRIVER', 'native') != 'native' or k.get('ENCODE_DEVICES'):
+            p.append('DOP currently requires the native single-device driver without a separate encode feed')
+        if k.get('ALGO') == 'full':
+            p.append('DOP currently requires an adapter; full fine-tuning needs a frozen original model')
+        if str(k.get('ALGO', '')).lower() in ('tlora', 'dylora'):
+            p.append('DOP currently requires an adapter without timestep-dependent or rank-sampled step state')
+        if not isinstance(k.get('DOP_WEIGHT', 1.0), (int, float)) or not 0 < k.get('DOP_WEIGHT', 1.0) < float('inf'):
+            p.append('DOP_WEIGHT must be positive and finite')
+    if k.get('CLEAN_END_SHARE', ''):
+        from kohakumoss.diffusion.timestep.clean_end import CleanEndPolicy
+        try:
+            CleanEndPolicy.parse(k['CLEAN_END_SHARE'], k.get('CLEAN_END_STEPS_PER_EPOCH', 0))
+        except ValueError as exc:
+            p.append(str(exc))
+        if k.get('PARALLEL', 'none') != 'none' or k.get('DRIVER', 'native') != 'native':
+            p.append('Clean-end Slide currently requires the native single-device driver')
+    if k.get('MASK_PRIOR_WEIGHT', 0.0) > 0 and k.get('ALGO') == 'full':
+        p.append('MASK_PRIOR_WEIGHT currently requires an adapter; full-model training needs a separate frozen copy of the main model')
     p += schedule_problems(k)
     p += objective_problems(k)
     p += _memory_problems(k)
@@ -287,7 +390,52 @@ def validate(k: dict) -> list[str]:
     p += step_sync_problems(k)
     p += wd_target_problems(k, is_full(k))
     p += outlier_problems(k, is_full(k))
+    if not isinstance(k.get('FIXED_IMAGE_NOISE', False), bool):
+        p.append('FIXED_IMAGE_NOISE must be True or False')
+    if k.get('STATIC_NOISE_FIT', 'strict') not in ('strict', 'center_crop'):
+        p.append('STATIC_NOISE_FIT must be strict or center_crop')
+    noise_path = k.get('STATIC_NOISE_FILE', '')
+    if not isinstance(noise_path, str):
+        p.append('STATIC_NOISE_FILE must be a path string')
+    elif noise_path:
+        import os
+        if not os.path.isfile(noise_path) or not noise_path.lower().endswith('.safetensors'):
+            p.append('STATIC_NOISE_FILE must point to an existing .safetensors file')
+        if k.get('OVERLONG') == 'drop_tokens':
+            p.append('STATIC_NOISE_FILE requires complete image token grids')
     p += distill_problems(k)
+    if k.get('TRAIN_QWEN_TEXT', False):
+        if k.get('TEXT_CACHE') != 'off':
+            p.append('Qwen adapter training requires TEXT_CACHE="off"')
+        if k.get('PARALLEL') != 'none' or k.get('ENCODE_DEVICES'):
+            p.append('Qwen adapter training currently requires single-device training')
+        if k.get('QWEN_TEXT_ALGO', 'lora') not in ('lora', 'loha'):
+            p.append('QWEN_TEXT_ALGO must be lora or loha')
+        rank, alpha = k.get('QWEN_TEXT_RANK', 8), k.get('QWEN_TEXT_ALPHA', 8.)
+        if isinstance(rank, bool) or not isinstance(rank, int) or rank < 1:
+            p.append('QWEN_TEXT_RANK must be a positive integer')
+        if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(alpha) or alpha <= 0:
+            p.append('QWEN_TEXT_ALPHA must be positive and finite')
+    elif k.get('QWEN_TEXT_ONLY', False):
+        p.append('QWEN_TEXT_ONLY requires TRAIN_QWEN_TEXT')
+    if k.get('EDIT_TRAINING', False):
+        if any(d.get('source') not in ('edit_pairs','aitk_moss_control_folder') for d in k.get('DATASETS', [])):
+            p.append('EDIT_TRAINING requires edit_pairs or AI Toolkit MOSS control sources for all datasets')
+        if k.get('ENCODE_DEVICES'):
+            p.append('EDIT_TRAINING currently requires the VAE in the training process')
+        if k.get('OVERLONG') == 'drop_tokens':
+            p.append('EDIT_TRAINING requires complete target and reference grids')
+        if k.get('PARALLEL') != 'none':
+            p.append('EDIT_TRAINING currently supports only single-device training')
+        if k.get('SAMPLE_EVERY', 0) and not all(d.get('source')=='aitk_moss_control_folder' for d in k.get('DATASETS', [])):
+            import os
+            images = k.get('EDIT_SAMPLE_IMAGES', ())
+            if not isinstance(images, (list, tuple)) or len(images) not in (1, len(k.get('SAMPLE_PROMPTS', ()))):
+                p.append('EDIT_SAMPLE_IMAGES needs one path or one path per sample prompt')
+            elif any(not isinstance(path, str) or not os.path.isfile(path) for path in images):
+                p.append('Every EDIT_SAMPLE_IMAGES path must be an existing file')
+    elif any(d.get('source') in ('edit_pairs','aitk_moss_control_folder') for d in k.get('DATASETS', [])):
+        p.append('edit_pairs sources require EDIT_TRAINING=True')
     return list(dict.fromkeys(p))
 
 
@@ -306,6 +454,12 @@ def plan_problems(k: dict, plan: MemoryPlan) -> list[str]:
     """What keeps a resolved MemoryPlan from running with the other knobs (PARALLEL,
     OPTIMIZER, COMPILE). See docs/guides/multi-gpu.md for the supported matrix."""
     p = []
+    if k.get('OPTIMIZER')=='adamw' and (k.get('OPTIMIZER_KWARGS') or {}).get('amsgrad') and plan.optim_state!='gpu':
+        p.append("AdamW AMSGrad requires device-resident optimizer state")
+    if k.get('OPTIMIZER') == 'automagic3' and (plan.fused_step or plan.grad_offload):
+        p.append('Automagic3 requires non-fused updates and no gradient offload in this experimental integration')
+    if k.get('CAPTION_PRIORITY_SCHEDULE') and plan.fused_step:
+        p.append('Caption priority requires an optimizer that updates only after all caption backwards')
     opt = k["OPTIMIZER"]
     if opt != "adamw" and plan.optim_state != "gpu":
         p.append(
@@ -324,6 +478,10 @@ def plan_problems(k: dict, plan: MemoryPlan) -> list[str]:
             "profile without 'optfused' / stream for full FT (e.g. 'ckpt-resident') or "
             "FUSED_STEP=False with MEMORY_PROFILE='manual'"
         )
+    if is_full(k) and plan.fused_step and (
+        k.get('SDA_ENABLED', False) or k.get('BLANK_PRESERVE_WEIGHT', 0.0) > 0
+    ):
+        p.append("Full-model SDA and blank preservation require an optimizer that steps after backward; use MEMORY_PROFILE='full-preserve' with OPTIMIZER='adamw'")
     if plan.checkpoint == "sub-block" and stream_spec(k):
         p.append(
             "checkpoint='sub-block' calls block parts directly: STREAM_LOSS / "

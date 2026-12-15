@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Encoder compute specs: the part of a cache key that names how an encoder computed
 (VAE dtype; text-encoder dtype, weight precision and quantization layout), and the
 encode callable that carries its spec. See docs/concepts/data.md#cache-keys."""
@@ -12,6 +13,7 @@ from kohakumoss_common.imports import import_object
 from kohakumoss_kernels.dtypes import NAME_OF
 
 WEIGHT_ONLY = ("int8", "fp8")
+DEFAULT_TEXT_MAX_LENGTH = 4096
 TEXT_SPEC_FIELDS = ("dtype", "precision", "quant_group", "fp8_recipe", "int8_compute")
 
 
@@ -26,7 +28,7 @@ def vae_spec(dtype: torch.dtype) -> str:
     return dtype_name(dtype)
 
 
-def text_spec(plan: TextEncoderPlan, dtype: torch.dtype, layout: str = "") -> str:
+def text_spec(plan: TextEncoderPlan, dtype: torch.dtype, layout: str = "", max_length: int = DEFAULT_TEXT_MAX_LENGTH) -> str:
     """`<dtype>/<precision>`, plus `g<quant_group>` for a weight-only int8 / fp8 base or
     the kernel recipe for fp8 compute, plus `int8c` for int8 compute, plus
     `src:<layout>` when the weights were stored quantized (a ComfyUI file's layout,
@@ -43,17 +45,19 @@ def text_spec(plan: TextEncoderPlan, dtype: torch.dtype, layout: str = "") -> st
         parts.append("int8c")
     if layout:
         parts.append(f"src:{layout}")
+    if max_length != DEFAULT_TEXT_MAX_LENGTH:
+        parts.append(f"maxlen:{max_length}")
     return "/".join(parts)
 
 
 def cache_specs(
-    vae_dtype: torch.dtype, plan: TextEncoderPlan, text_dtype, layout: str = ""
+    vae_dtype: torch.dtype, plan: TextEncoderPlan, text_dtype, layout: str = "", max_length: int = DEFAULT_TEXT_MAX_LENGTH
 ) -> dict:
     """The data knobs naming both specs (`LATENT_ENCODER_SPEC`, `TEXT_ENCODER_SPEC`), to
     merge into the knobs `DataConfig.from_knobs` reads."""
     return {
         "LATENT_ENCODER_SPEC": vae_spec(vae_dtype),
-        "TEXT_ENCODER_SPEC": text_spec(plan, text_dtype, layout),
+        "TEXT_ENCODER_SPEC": text_spec(plan, text_dtype, layout, max_length),
     }
 
 
@@ -80,7 +84,10 @@ def text_encoder_kwargs(k: dict) -> dict:
     TEXT_ENCODER_SPEC records) where the kwargs do not set them, for a factory taking a
     plan."""
     kwargs = dict(k["TEXT_ENCODER_KWARGS"])
-    if "plan" not in _params(k["TEXT_ENCODER"]):
+    parameters = _params(k["TEXT_ENCODER"])
+    if "max_length" in parameters and "TEXT_MAX_LENGTH" in k:
+        kwargs.setdefault("max_length", k["TEXT_MAX_LENGTH"])
+    if "plan" not in parameters:
         return kwargs
     train = dict(k.get("TEXT_ENCODE") or {})
     own = dict(kwargs.get("plan") or {})

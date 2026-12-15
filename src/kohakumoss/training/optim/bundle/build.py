@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Build the OptimBundle from knobs: groups -> optimiser -> schedule -> scaler -> bundle."""
 
 from collections.abc import Callable
@@ -76,9 +77,13 @@ def build_bundle(
     opt = make(groups=groups)
     train_mode, eval_mode = _mode_fns(opt)
     train_mode()
-    kind = (
+    if optimizer == 'automagic3' and getattr(opt, 'fused', False):
+        from kohakumoss.training.optim.bundle.automagic3 import Automagic3FusedBundle
+        kind = Automagic3FusedBundle
+    else:
+        kind = (
         partial(DeferredBundle, every=sync_every, last=steps) if sync_every else Bundle
-    )
+        )
     return kind(
         optimizer=opt,
         schedule=schedule_for(opt, schedule, steps),

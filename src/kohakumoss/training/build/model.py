@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Model-side build: backbone, fold, memory plan, trainable set, encoders, export."""
 
 import contextlib
@@ -68,6 +69,8 @@ class Built:
     sample_embeds: list | None = None
     feed: object | None = None
     teacher: object | None = None
+    blank_embed: object | None = None
+    edit_forward: object | None = None
 
 
 def build_backbone(k: dict, device: torch.device, prec: PrecisionConfig, defer=None):
@@ -279,13 +282,45 @@ def build_model(
     engines.exclude_params(trainable.trainable_params())
     backbone.bind_ops(OpSet.resolve(device, prec.compute, k["KERNELS"]))
     reserve = step_reserve(k, plan)
+    train_text = k.get('TRAIN_QWEN_TEXT', False)
+    encode_knobs = ({**k, 'TEXT_DEVICE': 'cpu', 'BLANK_PRESERVE_WEIGHT': 0.0}
+                    if train_text else k)
     if feed is None:
-        vae, text, embeds = build_encoders(k, device, prec, reserve, plan)
+        vae, text, embeds = build_encoders(encode_knobs, device, prec, reserve, plan)
     else:
         vae, text, embeds = fed_encoders(k, device, reserve, plan, feed)
+    blank = None
+    if k.get('BLANK_PRESERVE_WEIGHT', 0.0) > 0 and not train_text:
+        if not embeds:
+            raise RuntimeError('Blank preservation requires an encoded empty prompt')
+        blank = embeds.pop()
+        if k['SAMPLE_EVERY'] <= 0:
+            embeds = None
+    if train_text:
+        from kohakumoss.training.text_adapters.encoder import TrainableTextEncoder
+        from kohakumoss.training.text_adapters.composite import CompositeTrainable
+        text = TrainableTextEncoder(text, device, k.get('QWEN_TEXT_RANK', 8),
+                                    k.get('QWEN_TEXT_ALPHA', 8.), k.get('QWEN_TEXT_ALGO', 'lora'))
+        trainable = CompositeTrainable(trainable, text, k.get('QWEN_TEXT_ONLY', False),text_lr=k.get('QWEN_TEXT_LR'))
+        if k.get('BLANK_PRESERVE_WEIGHT', 0.0) > 0:
+            blank = lambda: text.encode([''])[0]
     teacher = build_teacher(k, device)
+    edit_forward = None
+    if k.get('EDIT_TRAINING', False):
+        from kohakumoss.training.edit_mode.batch_forward import EditBatchForward
+        edit_forward = EditBatchForward(backbone)
+        edit_forward.fused_full_single_sample = bool(full and plan.fused_step)
+        if teacher is not None:
+            class EditTeacher:
+                def __init__(self, original):
+                    self.model, self.dtype = original.model, original.dtype
+                    self.forward = EditBatchForward(self.model)
+                @torch.no_grad()
+                def __call__(self, p):
+                    return self.forward(p)
+            teacher = EditTeacher(teacher)
     trim_heap()
-    return Built(backbone, trainable, plan, engines, vae, text, embeds, feed, teacher)
+    return Built(backbone, trainable, plan, engines, vae, text, embeds, feed, teacher, blank, edit_forward)
 
 
 def component_path(k: dict, which: str) -> str:
@@ -310,6 +345,8 @@ def placement_lines(k: dict, built: Built, device) -> list[tuple[str, dict]]:
     if built.feed is not None:
         on = built.feed.text.device
         te = (f"text encoder and VAE encoding: the encode feed on {hl(on)}", {})
+    elif k.get('TRAIN_QWEN_TEXT', False):
+        te = ('text encoder: live trainable Qwen adapter, frozen weights streamed from host', {})
     elif te is None:
         sampled = " (the sample prompts were encoded at build, then it was freed)"
         why = sampled if k["SAMPLE_EVERY"] > 0 else ""
@@ -393,7 +430,7 @@ def data_knobs(k: dict, device: torch.device) -> dict:
     on = torch.device("cpu") if plan.memory == "cpu" else te_device
     plan, _, layout = resolve_text_plan(component_path(k, TEXT), plan, on, device)
     vae_dtype = resolve_vae_dtype(k.get("VAE_DTYPE", "auto"), device)
-    return {**k, **cache_specs(vae_dtype, plan, TEXT_DTYPES[plan.dtype], layout)}
+    return {**k, **cache_specs(vae_dtype, plan, TEXT_DTYPES[plan.dtype], layout, k.get("TEXT_MAX_LENGTH", 4096))}
 
 
 def sample_texts(k: dict) -> list[str]:
@@ -412,13 +449,14 @@ def build_encoders(
     step's peak the `auto` text-encoder and VAE placements keep free."""
     online_text = k["TEXT_CACHE"] != "offline"
     sampling = k["SAMPLE_EVERY"] > 0
-    need_vae = k["LATENT_CACHE"] != "offline" or sampling
+    blank = k.get('BLANK_PRESERVE_WEIGHT', 0.0) > 0
+    need_vae = k["LATENT_CACHE"] != "offline" or sampling or k.get('EDIT_TRAINING', False)
     vae = text = embeds = None
     vae_path = component_path(k, VAE)
     text_path = component_path(k, TEXT)
     if need_vae and vae_path:
         vae = training_vae(k, device, reserve, mem_plan, vae_path)
-    if (online_text or sampling) and text_path:
+    if (online_text or sampling or blank) and text_path:
         plan, te_device = training_text_plan(k, device, mem_plan)
         if not online_text:
             plan = replace(plan, free_after_use=True)
@@ -429,17 +467,25 @@ def build_encoders(
             text_path,
             te_device,
             plan,
+            max_length=k.get("TEXT_MAX_LENGTH", 4096),
             output_device=hold,
             auto_memory=choose,
             auto_w4a8=w4a8,
             run_device=device,
+            plato_config=k.get("PLATO_CONFIG", ""),
         )
+        if k.get("PLATO_KEY"):
+            from kohakumoss.encoders.text.plato import MossPlatoProjection
+            text.plato_projection = MossPlatoProjection(k["PLATO_KEY"])
+            if getattr(text.model.config, "hidden_size", None) != 2048:
+                raise ValueError("PLATO_KEY requires Qwen3.5-2B")
         if plan.ahead_device == "auto":
             text.output_to(ahead_device(text, device))
         rule = encoder_rule(k, "text", mem_plan)
         log.info(f"text encoder placement: {hl(text.plan.memory)} ({rule})")
-        if sampling:
-            embeds = [t.to(device) for t in text.encode(sample_texts(k))]
+        if (sampling or blank) and not k.get('TRAIN_QWEN_TEXT', False):
+            prompts = (sample_texts(k) if sampling else []) + ([''] if blank else [])
+            embeds = [t.to(device) for t in text.encode(prompts)]
         if not online_text:
             text = None
     return vae, text, embeds
@@ -487,6 +533,10 @@ def fed_encoders(k: dict, device, reserve: int, mem_plan, feed):
 def export(k: dict, built: Built, root: Path, metadata: dict) -> list[Path]:
     """Every export file of the knobs (`training.exports.export_files`) under `root`."""
     files = export_files(k, fused_qkv(k))
-    return write_exports(
+    out = [] if k.get('QWEN_TEXT_ONLY', False) else write_exports(
         files, built.trainable, built.backbone, root, run_name(k), metadata
     )
+    if k.get('TRAIN_QWEN_TEXT', False) and files:
+        from kohakumoss.training.text_adapters.export import export_comfy
+        out.append(export_comfy(built.text_encoder.model, root / f'{run_name(k)}-text-comfy.safetensors'))
+    return out

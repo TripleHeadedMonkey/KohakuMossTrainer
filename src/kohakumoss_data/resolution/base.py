@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Planner base: target size per row x batching function x over-long fit; epoch `e` is a
 pure function of the seed and the catalog, global batch `g = index * world + rank`, or
 with `balance` the rank's share of a cost-balanced step block. See
@@ -88,6 +89,7 @@ class Planner:
         drop_last: bool = True,
         balance: int = 0,
         attn_tokens: int = 18432,
+        reference_tokens: bool = False,
     ):
         if batching not in BATCHINGS:
             raise ValueError(f"batching must be one of {sorted(BATCHINGS)}")
@@ -110,6 +112,7 @@ class Planner:
         )
         self.balance = balance
         self.attn_tokens = attn_tokens
+        self.reference_tokens = reference_tokens
         self._blocks: dict[tuple[int, int], list[list[int]]] = {}
         self.targets = [self.target(i) for i in range(len(catalog))]
         self._epochs: dict[int, list[list[PlanItem]]] = {}
@@ -140,6 +143,8 @@ class Planner:
     def sizes(self, item: PlanItem) -> tuple[int, int]:
         """(image tokens, text tokens) of `item` after its over-long fit."""
         img = item.img_keep or self.geometry.tokens(item.target_hw)
+        if self.reference_tokens:
+            img *= 2
         text = self.text_len(item.row_id, item.caption_variant)
         return img, min(text, item.text_limit or text)
 

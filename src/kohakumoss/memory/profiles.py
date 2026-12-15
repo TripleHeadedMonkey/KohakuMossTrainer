@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Memory profiles: named presets over MemoryPlan knobs, resolved once per run.
 
 See docs/internals/offload.md for what each knob trades.
@@ -68,6 +69,18 @@ PROFILES: dict[str, dict] = {
         optim_state="stream",
         fused_step=True,
         grad_offload=True,
+    ),
+    # Full-parameter training with multiple student forwards must accumulate all
+    # contributions before stepping. CPU AdamW keeps the streamed masters and
+    # optimizer state off the GPU and steps them after backward.
+    "full-preserve": dict(
+        checkpoint="block",
+        act_offload=False,
+        base_precision="auto",
+        stream="ring",
+        stream_resident=2,
+        optim_state="cpu",
+        fused_step=False,
     ),
 }
 ORDER = ("speed", "balanced", "low", "minimal")

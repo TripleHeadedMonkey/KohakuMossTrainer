@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Dotted text-encoder factory for the offline text cache (scripts/data/cache_text.py)."""
 
 from pathlib import Path
@@ -34,7 +35,7 @@ def text_encoder_spec(
     spec = factory_plan(dtype, plan)
     on = torch.device("cpu") if spec.memory == "cpu" else torch.device(device)
     spec, _, layout = resolve_text_plan(path, spec, on, device)
-    return text_spec(spec, DTYPES[spec.dtype], layout)
+    return text_spec(spec, DTYPES[spec.dtype], layout, max_length)
 
 
 def text_encoder(

@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Optimiser knob checks: OPTIMIZER names an algorithm + implementation,
 OPTIMIZER_KWARGS against the chosen builder's signature, rounding against PRECISION,
 the EMA spec."""
@@ -59,6 +60,26 @@ def name_problems(k: dict) -> list[str]:
 def optimizer_problems(k: dict) -> list[str]:
     """Every OPTIMIZER / OPTIMIZER_KWARGS / rounding / EMA problem."""
     p = name_problems(k) + kwargs_problems(k)
+    if k['OPTIMIZER'] == 'automagic3':
+        kw = k.get('OPTIMIZER_KWARGS') or {}
+        if kw.get('fused', False):
+            if k.get('GRAD_ACC', 1) != 1 or k.get('CAPTION_PRIORITY_SCHEDULE'):
+                p.append('Automagic3 fused requires one backward per step; disable gradient accumulation and caption priority')
+            if k.get('PRECISION') != 'bf16' or k.get('GRAD_CLIP', 0):
+                p.append('Automagic3 fused requires bf16 and GRAD_CLIP=0; it performs its own update clipping')
+            if k.get('PARALLEL', 'none') != 'none' or k.get('DRIVER', 'native') != 'native':
+                p.append('Automagic3 fused currently requires the native single-device driver')
+            if k.get('EMA') not in (0, 0.0, None):
+                p.append('Automagic3 fused currently requires EMA=0')
+            if k.get('WD_TARGET', 'zero') != 'zero' or k.get('OUTLIER_DECAY') or (k.get('WEIGHT_DECAY', 0) and k.get('WD_RULES', 'moss') == 'moss'):
+                p.append('Automagic3 fused does not support Kohaku post-step weight-decay rules')
+        schedule = k.get('SCHEDULE') or {}
+        if schedule.get('mode') != 'constant' or schedule.get('warmup', 0):
+            p.append('Automagic3 needs a constant schedule with no warmup: it controls its own learning rate')
+        if k.get('CLEAN_END_SHARE'):
+            p.append('Automagic3 does not yet support Clean-end Slide LR modulation')
+        if k.get('STEP_SYNC', 'step') != 'step':
+            p.append('Automagic3 currently requires STEP_SYNC=step')
     rounding = (k.get("OPTIMIZER_KWARGS") or {}).get("rounding", "nearest")
     if rounding == "stochastic" and k["PRECISION"] != "bf16":
         p.append("stochastic rounding is bf16-only: use rounding='kahan' for fp16")

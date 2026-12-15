@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """QwenTextEncoder: prompts -> unpadded last hidden states, under a TextEncoderPlan."""
 
 import time
@@ -246,7 +247,7 @@ class QwenTextEncoder:
         self.plan = plan
         self.output_to(output_device or device)
         self.layout = layout
-        self.encoder_spec = text_spec(plan, self.dtype, layout)
+        self.encoder_spec = text_spec(plan, self.dtype, layout, max_length)
         self.pad_id = getattr(tokenizer, "pad_token_id", None) or 0
         self.padded = plan.layout == "padded"
         self.batch = 1 if plan.layout == "single" else plan.batch
@@ -258,6 +259,7 @@ class QwenTextEncoder:
         else:
             self.forward = HfForward(text, self.placement, self.pad_id)
             self.op_names = {}
+        self.plato_projection = None
         self._empty: Tensor | None = None
         self.stats = {"passes": 0, "prompts": 0, "tokens": 0, "seconds": 0.0}
         self.flops_per_token = flops_per_token(text)
@@ -292,6 +294,7 @@ class QwenTextEncoder:
         auto_memory: Callable | None = None,
         auto_w4a8: Callable | None = None,
         run_device: torch.device | str | None = None,
+        plato_config: str = "",
     ) -> "QwenTextEncoder":
         """`path` is a pipeline root (text_encoder/ + tokenizer/), a model dir (its own
         tokenizer files, else a sibling tokenizer/), a ComfyUI text-encoder file (the
@@ -313,7 +316,7 @@ class QwenTextEncoder:
         if is_comfy_text_file(path):
             tok = packaged_tokenizer()
             keep = plan.precision == stored and stored != "compute"
-            ck = comfy_checkpoint(path, keep)
+            ck = comfy_checkpoint(path, keep, plato_config)
             if stored != "compute" and not keep:
                 log.info(
                     f"text encoder precision {hl(plan.precision)}: the {hl(stored)} "
@@ -344,6 +347,8 @@ class QwenTextEncoder:
         return chat_text(self.tokenizer, prompt)
 
     def token_ids(self, prompts: Sequence[str]) -> list[list[int]]:
+        if self.plato_projection is not None:
+            prompts = [p.strip() for p in prompts]
         return token_ids(self.tokenizer, prompts, self.max_length)
 
     @torch.no_grad()
@@ -380,6 +385,8 @@ class QwenTextEncoder:
         self.stats["tokens"] += sum(lengths)
         self.stats["seconds"] += time.perf_counter() - start
         self.stats["h2d_bytes"] = self.placement.h2d_bytes
+        if self.plato_projection is not None:
+            out = [self.plato_projection(row) for row in out]
         return out
 
     def _placed_pass(self, texts, groups, packs, lengths) -> list[Tensor]:

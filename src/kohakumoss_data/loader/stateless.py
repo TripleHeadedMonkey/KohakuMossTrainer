@@ -1,8 +1,10 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Stateless whole-batch iteration: batch i is f(seed, rank, i), resume state is
 `{seed, start}`, the stream is the same for any worker count. See
 docs/concepts/data.md#loader."""
 
 import multiprocessing
+import json
 import sys
 from collections.abc import Callable
 from functools import partial
@@ -135,9 +137,25 @@ class Loader:
             yield batch
 
     def state_dict(self) -> dict[str, int]:
-        return {"seed": self.dataset.cfg.seed, "start": self.start + self.served}
+        state = {"seed": self.dataset.cfg.seed, "start": self.start + self.served}
+        identity = getattr(self.dataset, 'resolution_feature_identity', None)
+        if identity is not None:
+            state['resolution_feature_identity'] = identity
+        priority = getattr(self.dataset.cfg, 'caption_priority_schedule', ())
+        if priority:
+            state['caption_priority_identity'] = json.loads(json.dumps({
+                'schedule': priority, 'trigger': self.dataset.cfg.caption_priority_trigger}))
+        return state
 
     def load_state_dict(self, state: dict[str, int]) -> None:
+        identity = getattr(self.dataset, 'resolution_feature_identity', None)
+        if state.get('resolution_feature_identity') != identity:
+            raise ValueError('Cannot resume with a different resolution schedule or upscaler configuration')
+        priority = getattr(self.dataset.cfg, 'caption_priority_schedule', ())
+        expected = (json.loads(json.dumps({'schedule': priority, 'trigger': self.dataset.cfg.caption_priority_trigger}))
+                    if priority else None)
+        if state.get('caption_priority_identity') != expected:
+            raise ValueError('Cannot resume with a different caption priority schedule or trigger')
         if state["seed"] != self.dataset.cfg.seed:
             raise ValueError(
                 f"resume seed {state['seed']} != data seed {self.dataset.cfg.seed}"

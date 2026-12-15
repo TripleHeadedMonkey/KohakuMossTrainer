@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Euler sampling over packed batches: fp32 noise / state / CFG, per-sample seeds and sizes.
 
 CFG modes: `packed` runs cond and uncond samples in one packed forward and skips the
@@ -12,7 +13,7 @@ from functools import partial
 import torch
 from torch import Tensor
 
-from kohakumoss.diffusion.sampling.schedule import moss_sigmas
+from kohakumoss.diffusion.sampling.schedule import resolve_sample_sigmas
 from kohakumoss.types.seqinfo import SeqInfo, build_seqinfo
 from kohakumoss_common.calls import nothing
 from kohakumoss_data.resolution.geometry import LATENT_FACTOR
@@ -141,6 +142,7 @@ def sample_latents(
     cfg_mode: str = "packed",
     callback: Callable[[int, Tensor], None] | None = None,
     noise: Tensor | None = None,
+    sample_sigmas: Sequence[float] | None = None,
 ) -> SampleResult:
     """Positive / negative: per-sample unpadded embeddings [L_i, text_dim]; `cfg == 1`
     runs the positive branch only. `skip_layers=None` uses the config's negative skip;
@@ -164,7 +166,7 @@ def sample_latents(
         x = initial_noise(seeds, hw, backbone.cfg.latent_channels, device)
     else:
         x = noise.to(device, torch.float32)
-    sigmas = moss_sigmas(steps, shift).to(device)
+    sigmas = resolve_sample_sigmas(steps,shift,sample_sigmas).to(device)
     for i in range(len(sigmas) - 1):
         v = velocity(x, sigmas[i].expand(b))
         x = x + (sigmas[i + 1] - sigmas[i]) * v

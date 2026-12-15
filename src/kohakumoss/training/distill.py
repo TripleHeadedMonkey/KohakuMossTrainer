@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Distillation towards a frozen teacher DiT: the teacher's velocity at the student's
 inputs (same z_sigma, sigma, text) is a second target beside the data target.
 
@@ -80,7 +81,10 @@ def distill_problems(k: dict) -> list[str]:
         if float(k.get("DISTILL_WEIGHT", 0.0)) > 0:
             p.append("DISTILL_WEIGHT > 0 needs a TEACHER")
         return p
-    if float(k.get("DISTILL_WEIGHT", 0.0)) <= 0:
+    blank_weight = k.get('BLANK_PRESERVE_WEIGHT', 0.0)
+    blank_enabled = isinstance(blank_weight, (int, float)) and not isinstance(blank_weight, bool) and blank_weight > 0
+    if (float(k.get("DISTILL_WEIGHT", 0.0)) <= 0 and not k.get("SDA_ENABLED", False)
+            and not blank_enabled):
         p.append("TEACHER needs DISTILL_WEIGHT > 0")
     stream = k.get("TEACHER_STREAM", "compute")
     if stream not in STREAMS:

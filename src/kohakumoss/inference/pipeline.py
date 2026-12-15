@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """MossPipeline: text-to-image with the official MOSS sampler over packed batches."""
 
 import time
@@ -14,7 +15,7 @@ from torch import Tensor
 
 from kohakumoss.adapters.lycoris.tuning import set_lycoris_tuning
 from kohakumoss.diffusion.sampling import sample_latents, unpack
-from kohakumoss.diffusion.sampling.schedule import moss_sigmas
+from kohakumoss.diffusion.sampling.schedule import resolve_sample_sigmas
 from kohakumoss.inference import peaks
 from kohakumoss.inference import placement_report as report
 from kohakumoss.inference.components import Components
@@ -338,6 +339,8 @@ class MossPipeline:
         negative_embeds: Sequence[Tensor] | None = None,
         step_callback: Callable[[int, Tensor], None] | None = None,
         progress: bool = True,
+        noise: Sequence[Tensor] | None = None,
+        sample_sigmas: Sequence[float] | None = None,
     ) -> GenerateResult:
         """One image per prompt, `batch` prompts (0: all) per packed varlen forward of
         their own sizes. Sample i's noise and conditioning depend only on its
@@ -350,6 +353,8 @@ class MossPipeline:
         if te is not None and hasattr(te, "progress"):
             te.progress = progress
         vram = open_window(self.device)
+        if sample_sigmas is not None:
+            steps=len(sample_sigmas)
         with self._grad_ctx():
             pos, neg = self._embeddings(
                 prompts, negative_prompts, prompt_embeds, negative_embeds, cfg
@@ -359,6 +364,8 @@ class MossPipeline:
         seeds = list(seeds) if seeds is not None else list(range(n))
         size_list = [sizes] * n if isinstance(sizes[0], int) else list(sizes)
         chunks = batch_slices(n, batch)
+        if noise is not None and len(noise) != n:
+            raise ValueError('One packed noise tensor is required per sample')
         negs = [None] * len(chunks) if neg is None else [neg[c] for c in chunks]
         batch_max = self._largest_batch(pos, neg, size_list, chunks, cfg_mode)
         est = self._log_estimate(batch_max, max(h * w for h, w in size_list))
@@ -378,6 +385,9 @@ class MossPipeline:
             cfg_mode=cfg_mode,
             batch=batch,
         )
+        if sample_sigmas is not None:
+            call["sample_sigmas"]=list(sample_sigmas)
+            log.info(f"Preview uses explicit sigmas: {list(sample_sigmas)}")
         log.info(
             f"sampling {hl(n)} image(s) in {hl(len(chunks))} batch(es)",
             steps=steps,
@@ -395,6 +405,7 @@ class MossPipeline:
             cfg_mode=cfg_mode,
             step_callback=step_callback,
             progress=progress,
+            sample_sigmas=sample_sigmas,
         )
         convert = OUTPUTS[output]
         step_stats, latents = [], []
@@ -402,7 +413,8 @@ class MossPipeline:
             for b, (chunk, chunk_neg) in enumerate(zip(chunks, negs), start=1):
                 desc = f"batch {b}/{len(chunks)}"
                 res, stats = sample(
-                    pos[chunk], chunk_neg, size_list[chunk], seeds[chunk], desc
+                    pos[chunk], chunk_neg, size_list[chunk], seeds[chunk], desc,
+                    noise=None if noise is None else torch.cat(noise[chunk], dim=0),
                 )
                 step_stats.append(stats)
                 latents += unpack(res.latents, res.hw)
@@ -464,10 +476,12 @@ class MossPipeline:
         cfg_mode,
         step_callback,
         progress,
+        noise=None,
+        sample_sigmas=None,
     ):
         """One packed batch through the sampler under the sampling autocast, timed per
         step; returns (sample result, step stats)."""
-        sigmas = moss_sigmas(steps, shift).tolist()
+        sigmas = resolve_sample_sigmas(steps,shift,sample_sigmas).tolist()
         clock = StepClock(self.device, len(sigmas) - 1, self.weight_stream)
         clock.start()
         autocast = sampling_autocast(self.backbone, self.device)
@@ -490,6 +504,8 @@ class MossPipeline:
                 self.device,
                 cfg_mode,
                 partial(_step_report, pbar, sigmas, step_callback, clock),
+                noise=noise,
+                sample_sigmas=sample_sigmas,
             )
         return res, {"rows": clock.rows, **clock.summary()}
 

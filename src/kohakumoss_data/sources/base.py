@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Shared source helpers: image extensions, sidecar parsing, fingerprints, probes,
 manifest keys."""
 
@@ -15,7 +16,8 @@ IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".jxl", ".avif")
 
 def is_image(name: str) -> bool:
     """`name` has an image extension."""
-    return name.lower().endswith(IMAGE_EXTS)
+    stem = os.path.splitext(name)[0].lower()
+    return name.lower().endswith(IMAGE_EXTS) and not stem.endswith('-masklabel')
 
 
 def file_fingerprint(path: str) -> str:

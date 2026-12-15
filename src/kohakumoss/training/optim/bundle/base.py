@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """OptimBundle: optimiser + schedule + scaler + clipping as one object.
 
 `step()` makes the only host sync of a training step: the fp32 grad norm, the loss and
@@ -293,6 +294,8 @@ class Bundle:
 
     @property
     def lr(self) -> float:
+        if hasattr(self.optimizer, 'get_avg_learning_rate'):
+            return self.optimizer.get_avg_learning_rate()
         return float(self.optimizer.param_groups[0]["lr"])
 
     def state_dict(self) -> dict:

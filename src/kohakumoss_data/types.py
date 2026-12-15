@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Data-side types."""
 
 from collections.abc import Callable, Sequence
@@ -90,8 +91,15 @@ class HostBatch:
     latents: Tensor | None = None
     text: Tensor | None = None
     pixels: list[Tensor] | None = None
+    reference_pixels: list[Tensor] | None = None
+    reference_latents: Tensor | None = None
+    reference_latent_keys: list[str] = field(default_factory=list)
     prompts: list[str] | None = None
     loss_mask: Tensor | None = None
+    outside_mask: Tensor | None = None
+    dop_prompts: list[str] | None = None
+    dop_hits: Tensor | None = None
+    priority_prompts: dict | None = None
     index: int = -1
     rank: int = 0
     latent_keys: list[str] = field(default_factory=list)

@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Knob checks of the objective, precision fix, single-file weights and the schedule."""
 
 import os
@@ -42,7 +43,7 @@ def objective_warnings(k: dict) -> list[str]:
 def objective_problems(k: dict) -> list[str]:
     """LOSS, FP16_FIX='weights', and the components a single-file WEIGHTS needs."""
     p = []
-    if k["LOSS"] == "masked_mse":
+    if k["LOSS"] == "masked_mse" and not (k.get('MASKED_TRAINING', False) or k.get('ELEMENT_BOOST', False)):
         p.append(
             "LOSS='masked_mse' needs a per-token loss mask, and no dataset source "
             "produces one: use LOSS='mse' | 'huber' | 'l1'"

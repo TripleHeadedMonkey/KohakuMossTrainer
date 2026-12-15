@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """DataConfig: every data knob (lower-case names of the train-script globals)."""
 
 import os
@@ -64,6 +65,21 @@ class DataConfig:
     data_wait: float = 3600.0
     data_balance: bool = False
     grad_acc: int = 1
+    edit_training: bool = False
+    masked_training: bool = False
+    mask_floor: float = 0.1
+    mask_prior_weight: float = 0.0
+    dop_enabled: bool = False
+    dop_trigger: str = ''
+    dop_class: str = ''
+    dop_every: int = 1
+    element_boost: bool = False
+    element_boost_area: str = 'head'
+    element_boost_weight: float = 9.0
+    element_boost_steps_per_epoch: int = 0
+    element_boost_detector_python: str = ''
+    caption_priority_schedule: list = field(default_factory=list)
+    caption_priority_trigger: str = ''
 
     @classmethod
     def from_knobs(cls, knobs: dict) -> "DataConfig":
@@ -145,6 +161,31 @@ def data_problems(cfg: DataConfig) -> list[str]:
         )
     if not cfg.datasets:
         problems.append("DATASETS is empty")
+    if not 0 <= cfg.mask_floor <= 1:
+        problems.append('MASK_FLOOR must be between 0 and 1')
+    if cfg.element_boost and cfg.element_boost_area not in ('face', 'head', 'person', 'no_clothes', 'body_clothes', 'body', 'clothes', 'not_faces', 'background'):
+        problems.append('ELEMENT_BOOST_AREA is not a supported region')
+    if not 0 <= cfg.mask_prior_weight < float('inf'):
+        problems.append('MASK_PRIOR_WEIGHT must be finite and nonnegative')
+    if cfg.mask_prior_weight > 0 and not cfg.masked_training:
+        problems.append('MASK_PRIOR_WEIGHT requires MASKED_TRAINING')
+    if cfg.dop_enabled:
+        from kohakumoss_data.dop import pairs_of
+        try:
+            pairs_of(cfg.dop_trigger, cfg.dop_class)
+        except ValueError as exc:
+            problems.append(str(exc))
+        if cfg.dop_every < 1:
+            problems.append('DOP_EVERY must be a positive integer')
+    if cfg.element_boost and (cfg.element_boost_steps_per_epoch < 1 or not cfg.element_boost_detector_python):
+        problems.append('ELEMENT_BOOST needs ELEMENT_BOOST_STEPS_PER_EPOCH and ELEMENT_BOOST_DETECTOR_PYTHON')
+    if cfg.element_boost and (not 0 < cfg.element_boost_weight < float('inf')):
+        problems.append('ELEMENT_BOOST_WEIGHT must be positive and finite')
+    if cfg.element_boost and cfg.element_boost_detector_python and not os.path.isfile(cfg.element_boost_detector_python):
+        problems.append('ELEMENT_BOOST_DETECTOR_PYTHON must point to an existing interpreter')
+    if cfg.masked_training or cfg.element_boost:
+        if any(entry.get('source') not in ('folder', 'kohya', 'edit_pairs') for entry in cfg.datasets):
+            problems.append('MASKED_TRAINING and ELEMENT_BOOST currently need folder, kohya, or edit_pairs sources')
     caches_on = cfg.latent_cache != "off" or cfg.text_cache != "off"
     if caches_on and not resolved_cache_dir(cfg):
         problems.append(

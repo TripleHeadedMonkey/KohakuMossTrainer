@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Pieces both drivers share: batch grouping, per-step bookkeeping, checkpoint parts."""
 
 import contextlib
@@ -50,7 +51,18 @@ def account(state: TrainState, group: list) -> None:
         txt = hb.text_len.tolist()
         state.samples += len(img)
         state.text_tokens += sum(txt)
-        state.joint_sq += sum((a + b) ** 2 for a, b in zip(img, txt))
+        ref_counts=getattr(hb,'aitk_reference_tokens',None)
+        if ref_counts is not None:
+            if hb.aitk_isolate_refs:
+                state.joint_sq+=sum((a+b)*(a+b+c)+c*c for a,b,c in zip(img,txt,ref_counts,strict=True))
+            else:
+                state.joint_sq+=sum((a+b+c)**2 for a,b,c in zip(img,txt,ref_counts,strict=True))
+        elif (getattr(hb, 'reference_pixels', None) is None and
+                getattr(hb, 'reference_latents', None) is None):
+            state.joint_sq += sum((a + b) ** 2 for a, b in zip(img, txt))
+        else:
+            # Edit attention has full body-to-all and reference-only queries.
+            state.joint_sq += sum((a + b) * (2 * a + b) + a * a for a, b in zip(img, txt))
         state.tokens += sum(img)
         ids += hb.ids.tolist()
     state.batch_ids = ids
@@ -75,6 +87,10 @@ def micro_steps(
             join()
             with phase(BACKWARD):
                 bundle.backward(out.loss)
+            for name, extra_loss in getattr(step, 'priority_losses', lambda: ())():
+                with phase(BACKWARD):
+                    bundle.backward(extra_loss)
+                out.metrics[f'loss_caption_{name}'] = extra_loss.detach()
             out = out.detached()
         for name, value in out.metrics.items():
             sums[name] = value if name not in sums else sums[name] + value

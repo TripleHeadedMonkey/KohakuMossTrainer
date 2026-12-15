@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Qwen3.5 text-model forward over packed prompts on kohakumoss_kernels ops.
 
 Prompts are concatenated on one token axis with `cu_seqlens` boundaries and positions
@@ -261,7 +262,21 @@ class KernelForward:
         """`tick()` after each layer (over every pack)."""
         place = self.placement
         hs = [place.embed(p.ids) for p in packs]
-        ropes = [self.text.rotary_emb(h, p.pos[None]) for h, p in zip(hs, packs)]
+        return self._run(packs, hs, [p.pos[None] for p in packs], tick)
+
+    def conditioned(self, pack: Pack, slots: Tensor, image_features: Tensor, positions: Tensor) -> Tensor:
+        """Replace one row's image placeholders and use Qwen mRoPE positions."""
+        h = self.placement.embed(pack.ids)
+        if pack.take is not None or len(pack.lengths)!=1 or positions.shape!=(3,1,len(h)):
+            raise ValueError('Image conditioning requires one unpadded pack with three-axis positions')
+        if image_features.shape!=(slots.numel(),h.shape[-1]):
+            raise ValueError('Image feature dimensions do not match the language embedding')
+        h.index_copy_(0,slots.to(h.device),image_features.to(h))
+        return self._run([pack],[h],[positions.to(h.device)],nothing)[0]
+
+    def _run(self, packs, hs, positions, tick):
+        place = self.placement
+        ropes = [self.text.rotary_emb(h, pos) for h, pos in zip(hs, positions, strict=True)]
         ropes = [(c[0][:, None, :], s[0][:, None, :]) for c, s in ropes]
         for i, block in enumerate(self.blocks):
             place.enter[i]()

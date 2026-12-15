@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """The MOSS inference schedule: shifted sigmas snapped to the discrete training grid."""
 
 import torch
@@ -27,3 +28,14 @@ def moss_sigmas(
         training[torch.where(nearer_lower, lower, upper)]
     )
     return torch.cat((snapped, snapped.new_zeros(1)))
+
+
+def resolve_sample_sigmas(steps,shift,explicit=None):
+    """Return the native default grid or the supplied normalized grid plus clean."""
+    if explicit is None:
+        return moss_sigmas(steps,shift)
+    values=torch.tensor(explicit,dtype=torch.float32)
+    if (values.ndim!=1 or values.numel()==0 or not torch.isfinite(values).all()
+            or (values<=0).any() or (values>1).any() or (values[1:]>=values[:-1]).any()):
+        raise ValueError('Explicit sampling sigmas must be positive, at most one, and strictly descending')
+    return torch.cat((values,values.new_zeros(1)))

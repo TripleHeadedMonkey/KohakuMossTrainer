@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Offline cache passes: every geometry / flip a planner can emit, every caption
 variant; keys already stored are skipped (a pass resumes)."""
 
@@ -41,14 +42,10 @@ def latent_items(dataset) -> Iterator[PlanItem]:
 def _decode_chunk(pool: ThreadPoolExecutor, dataset, chunk: list) -> list[Future]:
     """Read the bytes of `chunk`'s items on this thread, decode them on `pool`."""
     return [
-        pool.submit(
-            dataset.decode,
-            dataset.open(item.row_id),
-            item.crop_ltrb,
-            item.target_hw,
-            item.flip,
-        )
-        for item, _ in chunk
+        (pool.submit(dataset.reference_pixels, item) if reference else
+         pool.submit(dataset.decode, dataset.open(item.row_id), item.crop_ltrb,
+                     item.target_hw, item.flip))
+        for item, _, reference in chunk
     ]
 
 
@@ -63,11 +60,16 @@ def build_latents(
     when the encoder's `encoder_spec` differs from LATENT_ENCODER_SPEC."""
     check_spec(encode, dataset.cfg.latent_encoder_spec, "LATENT_ENCODER_SPEC")
     cache = dataset.latents
-    groups: dict[tuple[int, int], list[tuple[PlanItem, str]]] = {}
+    groups: dict[tuple[int, int], list[tuple[PlanItem, str, bool]]] = {}
     for item in latent_items(dataset):
         key = cache.key(dataset.catalog[item.row_id], item)
         if key not in cache.store:
-            groups.setdefault(item.target_hw, []).append((item, key))
+            groups.setdefault(item.target_hw, []).append((item, key, False))
+        row = dataset.catalog[item.row_id]
+        if row.extra.get('edit_reference'):
+            key = dataset.reference_latent_key(item)
+            if key not in cache.store:
+                groups.setdefault(item.target_hw, []).append((item, key, True))
     chunks = [
         (target, groups[target][i : i + batch_size])
         for target in sorted(groups)
@@ -83,7 +85,7 @@ def build_latents(
                 ahead = _decode_chunk(pool, dataset, chunks[k + 1][1])
             h, w = target[0] // lf, target[1] // lf
             packed = encode(images, torch.tensor([[h, w]] * len(chunk)))
-            for j, (_, key) in enumerate(chunk):
+            for j, (_, key, _) in enumerate(chunk):
                 cache.put(key, packed[j * h * w : (j + 1) * h * w])
             written += len(chunk)
             if progress is not None:

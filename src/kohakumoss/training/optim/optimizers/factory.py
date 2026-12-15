@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Optimiser registry: name -> builder(groups, device, **hyper) -> torch Optimizer.
 OPTIMIZER names an algorithm and implementation; the placement builders of `adamw`
 (INTERNAL) are chosen by OPTIM_STATE, never named by OPTIMIZER."""
@@ -41,6 +42,7 @@ STATE_BYTES = {
     "muon": 8,
     "prodigy": 16,
     "schedule_free": 8,
+    "automagic3": 8,
 }
 
 
@@ -73,14 +75,14 @@ def _need(module, name: str):
 
 
 @OPTIMIZERS.register("adamw")
-def build_adamw(groups, device, lr, betas, eps, **_):
+def build_adamw(groups, device, lr, betas, eps, amsgrad=False, **_):
     fused = device.type == "cuda" and all(
         p.dtype in (torch.float32, torch.float16, torch.bfloat16)
         for g in groups
         for p in g["params"]
     )
     return torch.optim.AdamW(
-        _plain_groups(groups), lr=lr, betas=betas, eps=eps, fused=fused or None
+        _plain_groups(groups), lr=lr, betas=betas, eps=eps, fused=fused or None, amsgrad=amsgrad
     )
 
 
@@ -92,9 +94,10 @@ def build_adamw16(groups, device, lr, betas, eps, rounding="nearest", **_):
 
 
 @OPTIMIZERS.register("adamw8bit")
-def build_adamw8bit(groups, device, lr, betas, eps, **_):
+def build_adamw8bit(groups, device, lr, betas, eps, min_8bit_size=4096, **_):
     lib = _need(bnb, "bitsandbytes")
-    return lib.optim.AdamW8bit(_plain_groups(groups), lr=lr, betas=betas, eps=eps)
+    return lib.optim.AdamW8bit(_plain_groups(groups), lr=lr, betas=betas, eps=eps,
+                               min_8bit_size=min_8bit_size)
 
 
 @OPTIMIZERS.register("adamw8bit_kernel")
@@ -144,6 +147,18 @@ def build_host_state_adamw(groups, device, lr, betas, eps, pinned=True, **_):
 def build_prodigy(groups, device, lr, betas, eps, **_):
     lib = _need(prodigyopt, "prodigyopt")
     return lib.Prodigy(_plain_groups(groups), lr=lr, betas=betas, eps=eps)
+
+
+@OPTIMIZERS.register("automagic3")
+def build_automagic3(groups, device, lr, betas, eps, min_lr=1e-8, max_lr=1000.0,
+                     beta2=0.999, clip_threshold=1.0, polarity_history=8, fused=False, **_):
+    """Upstream AI Toolkit Automagic3, with an explicit fused-update bundle."""
+    if any(p.dtype != torch.float32 for group in groups for p in group['params']):
+        raise ValueError('Automagic3 currently requires fp32 trainable parameters')
+    from kohakumoss.training.optim.optimizers.automagic3 import Automagic3
+    return Automagic3(_plain_groups(groups), lr=lr, eps=eps, min_lr=min_lr, max_lr=max_lr,
+                      beta2=beta2, clip_threshold=clip_threshold,
+                      polarity_history=polarity_history, fused=fused)
 
 
 @OPTIMIZERS.register("schedule_free")

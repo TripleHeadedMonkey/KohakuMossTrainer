@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """ComfyUI quantized checkpoints: a quantized layer `<n>` stores its codes as
 `<n>.weight`, its scales, and `<n>.comfy_quant`, a uint8 JSON record of the format:
 
@@ -90,7 +91,7 @@ def comfy_layers(
             )
         fmt = FORMATS[name]
         rotation = (
-            int(record.get("convrot_groupsize", 0)) if record.get("convrot") else 0
+            int(record.get("convrot_groupsize", 0)) if record.get("convrot", "convrot_groupsize" in record) else 0
         )
         group = int(record.get("group_size", 0)) if fmt == "w4a8" else 0
         out[path] = ComfyLayer(path, fmt, rotation, group, _owned(path, have, fmt))

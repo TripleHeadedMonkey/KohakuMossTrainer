@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Native driver: the plain training loop (the default driver)."""
 
 from collections.abc import Callable
@@ -17,6 +18,19 @@ from kohakumoss.training.drivers.common import (
 from kohakumoss.training.state import TrainState
 from kohakumoss.training.step import image_token_count
 from kohakumoss_common.calls import nothing
+
+
+def apply_clean_lr(bundle, policy, step):
+    """Scale the scheduler's current LR for this optimizer step only."""
+    factor = policy.at_step(step)[1]
+    optimizer = getattr(bundle, 'optimizer', None)
+    if optimizer is None:
+        raise RuntimeError('Clean-end Slide needs an optimizer with parameter groups (fused backward is not supported)')
+    for group in optimizer.param_groups:
+        if hasattr(group['lr'], 'mul_'):
+            group['lr'].mul_(factor)
+        else:
+            group['lr'] *= factor
 
 
 class NativeDriver:
@@ -58,7 +72,16 @@ class NativeDriver:
         while state.step < self.steps:
             group = next(groups)
             count = loss_count(group, self.count_fn)
+            policy = getattr(step, 'clean_end_policy', None)
+            if policy is not None:
+                apply_clean_lr(bundle, policy, state.step)
+                lr_setting = float(bundle.optimizer.param_groups[0]['lr'])
             out = self.run_group(step, group, count, bundle, state, ema)
+            if policy is not None:
+                share, factor = policy.at_step(state.step)
+                out.metrics['clean_end_share'] = share
+                out.metrics['clean_end_lr_factor'] = factor
+                out.metrics['clean_end_lr_setting'] = lr_setting
             self.end_step()
             finish_step(state, group, bundle, ema, self.runner, out)
         self.checkpoints.finish(state.step, self.parts(state))

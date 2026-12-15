@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Loop-side build: objective + step, optimiser bundle, EMA, callbacks, driver."""
 
 import contextlib
@@ -61,6 +62,7 @@ from kohakumoss.training.step import (
     OnlineLatents,
     OnlineText,
     TrainStep,
+    comfy_positive_conditioning,
     token_counter,
 )
 from kohakumoss.training.stream_loss import build_penalty
@@ -95,9 +97,10 @@ def build_step(
     term and HARD_WEIGHT."""
     masked = is_masked(k)
     loss = build_loss(k, built)
-    sampler = sampler or build(
-        {"name": k["TIMESTEP"], **k["TIMESTEP_KWARGS"]}, TIMESTEPS
-    )
+    if sampler is None and k.get('CLEAN_END_SHARE', ''):
+        from kohakumoss.diffusion.timestep.clean_end import CleanEndPolicy, CleanEndTimestep
+        sampler = CleanEndTimestep(CleanEndPolicy.parse(k['CLEAN_END_SHARE'], k['CLEAN_END_STEPS_PER_EPOCH']))
+    sampler = sampler or build({"name": k["TIMESTEP"], **k["TIMESTEP_KWARGS"]}, TIMESTEPS)
     weighting = k.get("WEIGHTING", "none")
     extra = {}
     if penalty:
@@ -108,7 +111,22 @@ def build_step(
             "distill_weighting": build(
                 k.get("DISTILL_WEIGHTING") or weighting, WEIGHTINGS
             ),
+            "sda_enabled": k.get("SDA_ENABLED", False),
+            "sda_anchor_weight": k.get("SDA_ANCHOR_WEIGHT", 1.0),
+            "sda_diversity_weight": k.get("SDA_DIVERSITY_WEIGHT", 0.1),
+            "sda_huber_delta": k.get("SDA_HUBER_DELTA", 0.08),
+            "sda_pool_kernel": k.get("SDA_POOL_KERNEL", 8),
+            "sda_skip_threshold": k.get("SDA_SKIP_THRESHOLD", 0.15),
+            "blank_preserve_weight": k.get("BLANK_PRESERVE_WEIGHT", 0.0),
+            "blank_embed": getattr(built, 'blank_embed', None),
+            "mask_prior_weight": k.get('MASK_PRIOR_WEIGHT', 0.0),
+            "mask_prior_adapter": built.trainable,
+            "dop_weight": k.get('DOP_WEIGHT', 1.0) if k.get('DOP_ENABLED', False) else 0.0,
+            "dop_adapter": built.trainable,
         }
+    stream_penalty = build_penalty(k, built.backbone) if penalty else None
+    if stream_penalty is not None and getattr(built, 'edit_forward', None) is not None:
+        built.edit_forward.penalty = stream_penalty
     return TrainStep(
         backbone=built.backbone if forward is None else forward,
         loss_fn=loss,
@@ -122,8 +140,18 @@ def build_step(
         pre_forward=built.trainable.begin_step,
         rank=data_rank,
         keep=None if recorder is None else recorder.keep,
-        penalty=build_penalty(k, built.backbone) if penalty else None,
+        penalty=stream_penalty,
         probe=build_probe(k, built.backbone) if penalty else None,
+        positive_contrast_enabled=k.get("POSITIVE_CONTRAST_ENABLED", False),
+        positive_contrast=k.get("POSITIVE_CONTRAST", 1.5),
+        positive_contrast_blend=k.get("POSITIVE_CONTRAST_BLEND", 0.25),
+        positive_contrast_blend_left=k.get("POSITIVE_CONTRAST_BLEND_LEFT", 0.15),
+        positive_contrast_blend_right=k.get("POSITIVE_CONTRAST_BLEND_RIGHT", 0.35),
+        edit_forward=getattr(built, 'edit_forward', None),
+        fixed_image_noise=k.get('FIXED_IMAGE_NOISE', False),
+        static_noise_file=k.get('STATIC_NOISE_FILE', ''),
+        static_noise_fit=k.get('STATIC_NOISE_FIT', 'strict'),
+        caption_priority_schedule=k.get('CAPTION_PRIORITY_SCHEDULE', ()) if penalty else (),
         **extra,
     )
 
@@ -147,16 +175,44 @@ def build_batcher(
     what a later hit returns. Under the encode feed every batch arrives encoded (the
     feed rounds and writes), so the batcher only moves it."""
     kw = {"masked": is_masked(k)}
+    if k.get('CAPTION_PRIORITY_SCHEDULE'):
+        if built.text_encoder is None:
+            raise ValueError('Caption priority requires an online text encoder')
+        from kohakumoss.training.step import FrozenDopEncoder
+        kw['priority_encode'] = FrozenDopEncoder(built.text_encoder.encode)
+    if k.get('DOP_ENABLED', False):
+        if built.text_encoder is None:
+            raise ValueError('DOP requires an online text encoder')
+        kw['dop_encode'] = built.text_encoder.encode
+        if k.get('TRAIN_QWEN_TEXT', False):
+            from functools import partial
+            from kohakumoss.training.step import FrozenDopEncoder, encode_without_text_adapter
+            kw['dop_reference_encode'] = FrozenDopEncoder(partial(encode_without_text_adapter, built.text_encoder))
+        else:
+            from kohakumoss.training.step import FrozenDopEncoder
+            kw['dop_encode'] = FrozenDopEncoder(built.text_encoder.encode)
+    if k.get('EDIT_TRAINING', False):
+        if built.vae is None:
+            raise ValueError('Edit training requires an online VAE for reference images')
+        kw['reference_encode'] = built.vae.encode_images
+        if k['LATENT_CACHE'] == 'online' and dataset is not None:
+            kw['reference_round'] = dataset.latents.as_cached
+            if writer is not None:
+                kw['reference_write'] = writer.references
     if built.feed is not None:
         return DeviceBatcher(device, built.backbone.cfg.rope_axes, **kw)
     if k["TEXT_CACHE"] != "offline":
-        rounding = (
-            {"as_cached": dataset.texts.as_cached}
-            if k["TEXT_CACHE"] == "online" and dataset is not None
-            else {}
-        )
-        source = None if ahead is None else ahead.take
-        kw["text"] = OnlineText(built.text_encoder.encode, source=source, **rounding)
+        if k.get('TRAIN_QWEN_TEXT', False):
+            from kohakumoss.training.text_adapters.live_batch import LiveText
+            kw['text'] = LiveText(built.text_encoder)
+        else:
+            rounding = (
+                {"as_cached": dataset.texts.as_cached}
+                if k["TEXT_CACHE"] == "online" and dataset is not None
+                else {}
+            )
+            source = None if ahead is None else ahead.take
+            kw["text"] = OnlineText(built.text_encoder.encode, source=source, **rounding)
     if k["LATENT_CACHE"] != "offline":
         rounding = (
             {"as_cached": dataset.latents.as_cached}
@@ -175,7 +231,7 @@ def build_batcher(
 def build_ahead(k: dict, built, loader):
     """The encode-ahead loader wrapper when text is encoded online (one text-encoder pass
     per TEXT_ENCODE['ahead'] host batches), else None."""
-    if k["TEXT_CACHE"] == "offline" or built.text_encoder is None:
+    if k["TEXT_CACHE"] == "offline" or built.text_encoder is None or k.get('TRAIN_QWEN_TEXT', False):
         return None
     plan = getattr(built.text_encoder, "plan", None)
     n = 1 if plan is None else plan.ahead
@@ -312,6 +368,12 @@ def sample_settings(k: dict, embeds: list | None = None) -> dict:
             prompt_embeds=embeds[: len(prompts)],
             negative_embeds=[embeds[-1]] * len(prompts),
         )
+    if k.get('EDIT_TRAINING', False):
+        # Keep the reference paths alongside the prompts and seed in settings.json.
+        text['edit_sample_images'] = list(k.get('EDIT_SAMPLE_IMAGES', ()))
+    if k.get('STATIC_NOISE_FILE'):
+        text['static_noise_file'] = k['STATIC_NOISE_FILE']
+        text['static_noise_fit'] = k.get('STATIC_NOISE_FIT', 'strict')
     return {
         **text,
         "sizes": tuple(k["SAMPLE_SIZE"]),
@@ -330,9 +392,12 @@ class PipelineImages:
     missing kernel configs up to the end of its first sampler step
     (`window.tuning_window`); later calls time nothing."""
 
-    def __init__(self, pipe, autocast=contextlib.nullcontext):
+    def __init__(self, pipe, autocast=contextlib.nullcontext, positive_contrast=None, live_text=None, static_noise=None):
         self.pipe = pipe
         self.autocast = autocast
+        self.positive_contrast = positive_contrast
+        self.live_text = live_text
+        self.static_noise = static_noise
         self._run = PipelineImages._first
 
     def __call__(self, **settings) -> list:
@@ -346,6 +411,24 @@ class PipelineImages:
             return self._later(**settings)
 
     def _later(self, **settings) -> list:
+        settings.pop('static_noise_file', None)
+        settings.pop('static_noise_fit', None)
+        if self.static_noise is not None:
+            sizes = settings['sizes']
+            n = len(settings['prompts'])
+            size_list = [sizes] * n if isinstance(sizes[0], int) else list(sizes)
+            settings['noise'] = self.static_noise.for_sizes(size_list, self.pipe.backbone.cfg.latent_channels, self.pipe.device)
+        if self.live_text is not None:
+            settings['prompt_embeds'] = self.live_text.encode(settings['prompts'])
+            settings['negative_embeds'] = self.live_text.encode(settings['negative_prompts'])
+        if self.positive_contrast is not None:
+            embeds = settings.get("prompt_embeds")
+            if embeds is None:
+                embeds = self.pipe.encode(settings["prompts"])
+            contrast, blend, left, right = self.positive_contrast
+            settings["prompt_embeds"] = [
+                comfy_positive_conditioning(x, contrast, blend, left, right) for x in embeds
+            ]
         with self.autocast():
             return self.pipe.generate(**settings).images
 
@@ -440,18 +523,30 @@ def build_callbacks(
     cbs += release_callbacks(device, rows, k["STEP_RELEASE"], level != "train")
     cbs += vram_metric_callbacks(level, rows, timeline, device_use)
     if k["SAMPLE_EVERY"] > 0 and is_main:
-        pipe = MossPipeline.from_components(
-            built.backbone,
-            built.text_encoder,
-            built.vae,
-            memory_plan=built.plan,
-            weight_stream=built.engines.weight_stream,
-        )
+        from kohakumoss.training.step import ImportedNoise
+        static_noise = ImportedNoise(k['STATIC_NOISE_FILE'], k.get('STATIC_NOISE_FIT', 'strict')) if k.get('STATIC_NOISE_FILE') else None
+        contrast = ((k.get("POSITIVE_CONTRAST", 1.5), k.get("POSITIVE_CONTRAST_BLEND", 0.25),
+                     k.get("POSITIVE_CONTRAST_BLEND_LEFT", 0.15), k.get("POSITIVE_CONTRAST_BLEND_RIGHT", 0.35))
+                    if k.get("POSITIVE_CONTRAST_ENABLED", False) else None)
+        if k.get('EDIT_TRAINING', False):
+            from kohakumoss.training.edit_mode.preview import EditPreview
+            preview = EditPreview(built, device, k.get('EDIT_SAMPLE_IMAGES', ()), contrast, static_noise)
+        else:
+            pipe = MossPipeline.from_components(
+                built.backbone,
+                built.text_encoder,
+                built.vae,
+                memory_plan=built.plan,
+                weight_stream=built.engines.weight_stream,
+            )
+            preview = PipelineImages(pipe, autocast, positive_contrast=contrast,
+                     live_text=built.text_encoder if k.get('TRAIN_QWEN_TEXT', False) else None,
+                     static_noise=static_noise)
         cbs.append(
             SampleGrid(
                 k["SAMPLE_EVERY"],
-                PipelineImages(pipe, autocast),
-                sample_settings(k, built.sample_embeds),
+                preview,
+                sample_settings(k, None if k.get('TRAIN_QWEN_TEXT', False) else built.sample_embeds),
                 output_dir,
                 logger,
                 built.backbone,
@@ -460,6 +555,7 @@ def build_callbacks(
                 k.get("SAMPLE_AT_START", False),
             )
         )
+        cbs[-1].preview_weight_file=k.get("WEIGHTS")
     if k["SAMPLE_EVERY"] > 0 and dist_rank()[1] > 1:
         start = k.get("SAMPLE_AT_START", False)
         cbs.append(MeetRanks(k["SAMPLE_EVERY"], "sampled", ranks_meet, start))
@@ -590,3 +686,20 @@ def fixed_batches(loader, batcher, count: int) -> list:
         if len(out) >= count:
             break
     return out
+
+
+class LiveValidationBatches:
+    """Retain host inputs and re-encode text with current adapter weights per audit."""
+    def __init__(self, loader, batcher, count):
+        self.batcher = batcher
+        self.batches = []
+        for hb in loader:
+            self.batches.append(hb)
+            if len(self.batches) >= count:
+                break
+
+    def __len__(self):
+        return len(self.batches)
+
+    def __iter__(self):
+        return (self.batcher(hb) for hb in self.batches)

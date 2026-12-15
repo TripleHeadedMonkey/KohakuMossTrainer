@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """TrainStep (driver-independent) and the HostBatch -> DeviceBatch transfer.
 
 An online cache hit arrives with `latents` / `text` set and is used as is; a miss
@@ -6,10 +7,11 @@ arrives with `pixels` / `prompts` and is encoded.
 
 import contextlib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 
 from kohakumoss.diffusion.objective import TokenNormalizer, noise_latents
@@ -22,6 +24,77 @@ from kohakumoss_data.seeds import seed_of
 
 def _move(t: Tensor, device) -> Tensor:
     return t.to(device, non_blocking=True)
+
+
+def image_fixed_noise(batch, seed: int, device, stream: str = 'primary') -> Tensor:
+    """Per-catalog-image noise, independent of batch order, rank and step."""
+    ids = batch.ids.detach().cpu().tolist()
+    bounds = batch.seq.cu_img.detach().cpu().tolist()
+    if len(bounds) != len(ids) + 1 or bounds[-1] != batch.latents.shape[0]:
+        raise ValueError('Fixed image noise needs a matching ID and token grid for each image')
+    chunks = []
+    for image_id, lo, hi in zip(ids, bounds, bounds[1:]):
+        generator = torch.Generator(device=device).manual_seed(
+            seed_of('fixed_image_noise', seed, int(image_id), stream))
+        chunks.append(torch.randn((hi - lo, *batch.latents.shape[1:]),
+                                  generator=generator, device=device, dtype=torch.float32))
+    return torch.cat(chunks, dim=0)
+
+
+class ImportedNoise:
+    """One exact ComfyUI noise tensor, repeated without resizing or renormalizing."""
+    def __init__(self, path: str, fit: str = 'strict'):
+        from safetensors.torch import load_file
+        values = load_file(path, device='cpu')
+        if set(values) != {'noise'}:
+            raise ValueError('Static noise file must contain exactly one tensor named noise')
+        noise = values['noise']
+        if noise.ndim != 4 or noise.shape[0] != 1 or not noise.is_floating_point():
+            raise ValueError('Static noise must have shape [1, channels, height, width]')
+        if not torch.isfinite(noise).all():
+            raise ValueError('Static noise contains non-finite values')
+        if fit not in ('strict', 'center_crop'):
+            raise ValueError('Static noise fit must be strict or center_crop')
+        self.fit = fit
+        self.noise = noise.float().contiguous()
+
+    def for_batch(self, batch, device):
+        noise = self.noise
+        channels = batch.latents.shape[1]
+        if noise.shape[1] * 4 == channels:
+            from kohakumoss.encoders.vae import patchify
+            if noise.shape[2] % 2 or noise.shape[3] % 2:
+                raise ValueError('Unpacked noise dimensions must be even')
+            noise = patchify(noise)
+        if noise.shape[1] != channels:
+            raise ValueError(f'Static noise channels {noise.shape[1]} do not match training channels {channels}')
+        h, w = noise.shape[-2:]
+        sizes = batch.seq.hw.detach().cpu().tolist()
+        bounds = batch.seq.cu_img.detach().cpu().tolist()
+        parts = []
+        for i, (y, x) in enumerate(sizes):
+            y, x = int(y), int(x)
+            if (y <= 0 or x <= 0 or y > h or x > w or
+                (self.fit == 'strict' and (y, x) != (h, w)) or
+                bounds[i+1] - bounds[i] != y*x):
+                raise ValueError(f'Static noise has latent grid {h}x{w}; incompatible image grid {y}x{x} for {self.fit}')
+            top, left = (h-y)//2, (w-x)//2
+            cropped = noise[0, :, top:top+y, left:left+x]
+            parts.append(cropped.flatten(1).transpose(0, 1).contiguous().to(device))
+        return torch.cat(parts, 0)
+
+    def for_sizes(self, sizes, channels, device):
+        """Return the same packed noise for preview image sizes (in pixels)."""
+        from types import SimpleNamespace
+        if any(h <= 0 or w <= 0 or h % 16 or w % 16 for h, w in sizes):
+            raise ValueError('Preview sizes must be positive multiples of 16')
+        hw = torch.tensor([(h // 16, w // 16) for h, w in sizes], dtype=torch.int64)
+        counts = hw[:, 0] * hw[:, 1]
+        bounds = torch.cat((torch.zeros(1, dtype=torch.int64), counts.cumsum(0)))
+        batch = SimpleNamespace(latents=torch.empty((0, channels)),
+                                seq=SimpleNamespace(hw=hw, cu_img=bounds))
+        packed = self.for_batch(batch, device)
+        return list(packed.split(counts.tolist(), dim=0))
 
 
 def _mask_move(hb, device) -> Tensor:
@@ -49,6 +122,41 @@ def _as_is(x, *args):
 
 def _encode_prompts(encode: Callable, hb) -> list[Tensor]:
     return encode(hb.prompts)
+
+
+def encode_without_text_adapter(encoder, prompts):
+    """Reference Qwen encodings with text LoRA/LoHa temporarily disabled."""
+    from kohakumoss.training.text_adapters.text_lora import TextLoRALinear, TextLoHaLinear
+    adapters = [module for module in encoder.model.modules()
+                if isinstance(module, (TextLoRALinear, TextLoHaLinear))]
+    if not adapters:
+        raise ValueError('DOP expected trainable text adapters but found none')
+    scales = [module.scale for module in adapters]
+    try:
+        for module in adapters:
+            module.scale = 0.0
+        with torch.no_grad():
+            return encoder.encode(prompts)
+    finally:
+        for module, scale in zip(adapters, scales):
+            module.scale = scale
+
+
+class FrozenDopEncoder:
+    """Cache frozen trigger-free embeddings per process without holding GPU memory."""
+    def __init__(self, encode):
+        self.encode = encode
+        self.cache = {}
+
+    def __call__(self, prompts):
+        missing = list(dict.fromkeys(prompt for prompt in prompts if prompt not in self.cache))
+        if missing:
+            with torch.no_grad():
+                values = self.encode(missing)
+            if len(values) != len(missing):
+                raise ValueError('DOP encoder returned the wrong number of embeddings')
+            self.cache.update({prompt: value.detach().to('cpu') for prompt, value in zip(missing, values)})
+        return [self.cache[prompt] for prompt in prompts]
 
 
 class OnlineText:
@@ -151,6 +259,12 @@ class DeviceBatcher:
         latents: Callable = _cached_latents,
         on_encoded: Callable = nothing,
         masked: bool = False,
+        reference_encode: Callable | None = None,
+        reference_round: Callable | None = None,
+        reference_write: Callable | None = None,
+        dop_encode: Callable | None = None,
+        dop_reference_encode: Callable | None = None,
+        priority_encode: Callable | None = None,
     ):
         self.device = device
         self.rope_axes = rope_axes
@@ -158,6 +272,12 @@ class DeviceBatcher:
         self.latents = latents
         self.on_encoded = on_encoded
         self.mask = _mask_move if masked else nothing
+        self.reference_encode = reference_encode
+        self.reference_round = reference_round
+        self.reference_write = reference_write
+        self.dop_encode = dop_encode
+        self.dop_reference_encode = dop_reference_encode
+        self.priority_encode = priority_encode
 
     def __call__(self, hb) -> DeviceBatch:
         text, text_len = self.text(hb, self.device)
@@ -169,6 +289,43 @@ class DeviceBatcher:
                 hb.hw, text_len, self.rope_axes, img_keep=hb.img_keep
             )
         seq = layout.to(self.device)
+        priority_text = {}
+        if getattr(hb, 'priority_prompts', None):
+            if self.priority_encode is None:
+                raise ValueError('Caption priority requires a frozen online text encoder')
+            for name, prompts in hb.priority_prompts.items():
+                with torch.no_grad():
+                    parts = cap_text(self.priority_encode(prompts), hb.text_limit)
+                lengths = torch.tensor([part.shape[0] for part in parts], dtype=torch.int32)
+                encoded = _move(torch.cat(parts, 0), self.device)
+                pseq = build_seqinfo(hb.hw, lengths, self.rope_axes, img_keep=hb.img_keep).to(self.device)
+                priority_text[name] = (encoded, pseq)
+        dop_text = dop_reference_text = dop_seq = dop_hits = None
+        if getattr(hb, 'dop_prompts', None) is not None:
+            if self.dop_encode is None:
+                raise ValueError('DOP requires an online text encoder')
+            parts = cap_text(self.dop_encode(hb.dop_prompts), hb.text_limit)
+            lengths = torch.tensor([part.shape[0] for part in parts], dtype=torch.int32)
+            dop_text = _move(torch.cat(parts, 0), self.device)
+            if self.dop_reference_encode is None:
+                dop_reference_text = dop_text.detach()
+            else:
+                reference = cap_text(self.dop_reference_encode(hb.dop_prompts), hb.text_limit)
+                if [part.shape[0] for part in reference] != lengths.tolist():
+                    raise ValueError('DOP text reference token lengths differ from student')
+                dop_reference_text = _move(torch.cat(reference, 0), self.device)
+            dop_seq = build_seqinfo(hb.hw, lengths, self.rope_axes, img_keep=hb.img_keep).to(self.device)
+            dop_hits = _move(hb.dop_hits, self.device)
+        references = _move(hb.reference_latents, self.device) if hb.reference_latents is not None else None
+        if references is None and hb.reference_pixels is not None:
+            if self.reference_encode is None:
+                raise ValueError('Edit reference images require an online VAE encoder')
+            with torch.no_grad():
+                references = _move(self.reference_encode(hb.reference_pixels, hb.hw), self.device)
+                if self.reference_write is not None:
+                    self.reference_write(hb, references)
+                if self.reference_round is not None:
+                    references = self.reference_round(references, hb.hw)
         return DeviceBatch(
             ids=hb.ids,
             seq=seq,
@@ -177,8 +334,15 @@ class DeviceBatcher:
             text_drop=_move(hb.text_drop, self.device),
             weight=_move(hb.weight, self.device),
             loss_mask=self.mask(hb, self.device),
+            outside_mask=_move(hb.outside_mask, self.device) if getattr(hb, 'outside_mask', None) is not None else None,
+            dop_text=dop_text,
+            dop_reference_text=dop_reference_text,
+            dop_seq=dop_seq,
+            dop_hits=dop_hits,
+            priority_text=priority_text,
             pixels=hb.pixels,
             prompts=hb.prompts,
+            reference_latents=references,
         )
 
 
@@ -201,7 +365,7 @@ def mask_token_count(hb) -> int:
 
 def token_counter(masked: bool) -> Callable:
     """The host-side loss-token count for the configured loss."""
-    return mask_token_count if masked else image_token_count
+    return image_token_count
 
 
 def _batch_mask(batch: DeviceBatch) -> Tensor:
@@ -227,6 +391,22 @@ class Prepared:
     target: Tensor
     weight: Tensor
     mask: Tensor | None
+    reference_latents: Tensor | None = None
+
+
+def comfy_positive_conditioning(text: Tensor, contrast: float, blend: float,
+                                left: float = 0.15, right: float = 0.35) -> Tensor:
+    """ComfyUI positive graph: contrast -> 0.75 -> 0.9 -> two blends -> final blend.
+
+    blend is the final average's conditioning_to_strength. Operations intentionally
+    remain separate to follow ComfyUI's tensor dtype and intermediate rounding.
+    """
+    curved = text.sign() * text.abs().pow(contrast)
+    intermediate = torch.zeros_like(text) * 0.25 + curved * 0.75
+    intermediate = intermediate * 0.9
+    a = intermediate * left + text * (1.0 - left)
+    b = intermediate * right + text * (1.0 - right)
+    return a * blend + b * (1.0 - blend)
 
 
 class TrainStep:
@@ -263,7 +443,61 @@ class TrainStep:
         hard_weight: float = 1.0,
         distill_weight: float = 0.0,
         distill_weighting: Callable | None = None,
+        positive_contrast_enabled: bool = False,
+        positive_contrast: float = 1.5,
+        positive_contrast_blend: float = 0.25,
+        positive_contrast_blend_left: float = 0.15,
+        positive_contrast_blend_right: float = 0.35,
+        sda_enabled: bool = False,
+        sda_anchor_weight: float = 1.0,
+        sda_diversity_weight: float = 0.1,
+        sda_huber_delta: float = 0.08,
+        sda_pool_kernel: int = 8,
+        sda_skip_threshold: float = 0.15,
+        blank_preserve_weight: float = 0.0,
+        blank_embed: Tensor | None = None,
+        mask_prior_weight: float = 0.0,
+        mask_prior_adapter=None,
+        dop_weight: float = 0.0,
+        dop_adapter=None,
+        edit_forward: Callable | None = None,
+        fixed_image_noise: bool = False,
+        static_noise_file: str = '',
+        static_noise_fit: str = 'strict',
+        caption_priority_schedule=None,
     ):
+        from kohakumoss.training.caption_priority import PrioritySchedule
+        self.caption_priority = PrioritySchedule(caption_priority_schedule) if caption_priority_schedule else None
+        self._priority_state = None
+        self.fixed_image_noise = fixed_image_noise
+        self.fixed_noise_seed = seed
+        self.static_noise = ImportedNoise(static_noise_file, static_noise_fit) if static_noise_file else None
+        self.blank_preserve_weight = float(blank_preserve_weight)
+        self.mask_prior_weight = float(mask_prior_weight)
+        self.mask_prior_adapter = mask_prior_adapter
+        self.dop_weight = float(dop_weight)
+        self.dop_adapter = dop_adapter
+        if self.dop_weight and not hasattr(dop_adapter, 'set_multiplier'):
+            raise ValueError('DOP requires a disableable transformer adapter')
+        if self.mask_prior_weight and not hasattr(mask_prior_adapter, 'set_multiplier'):
+            raise ValueError('Mask prior requires a disableable transformer adapter')
+        self.edit_forward = edit_forward
+        self.blank_embed = blank_embed
+        if self.blank_preserve_weight > 0 and (teacher is None or blank_embed is None):
+            raise ValueError('Blank preservation requires a frozen teacher and encoded empty prompt')
+        self.sda_enabled = sda_enabled
+        self.sda_anchor_weight = sda_anchor_weight
+        self.sda_diversity_weight = sda_diversity_weight
+        self.sda_huber_delta = sda_huber_delta
+        self.sda_pool_kernel = sda_pool_kernel
+        self.sda_skip_threshold = sda_skip_threshold
+        if sda_enabled and teacher is None:
+            raise ValueError('SDA requires a frozen teacher')
+        self.positive_contrast_enabled = positive_contrast_enabled
+        self.positive_contrast = positive_contrast
+        self.positive_contrast_blend = positive_contrast_blend
+        self.positive_contrast_blend_left = positive_contrast_blend_left
+        self.positive_contrast_blend_right = positive_contrast_blend_right
         self.penalty = penalty
         self.probe = probe
         self.teacher = teacher
@@ -271,7 +505,7 @@ class TrainStep:
         self.distill_weight = float(distill_weight)
         self.distill_weighting = distill_weighting or weighting
         self.composite = (
-            penalty is not None or teacher is not None or self.hard_weight != 1.0
+            penalty is not None or teacher is not None or self.hard_weight != 1.0 or self.mask_prior_weight > 0 or self.dop_weight > 0
         )
         self.pre_forward = pre_forward or nothing
         self.keep = keep or nothing
@@ -279,11 +513,12 @@ class TrainStep:
         self.loss_fn = loss_fn
         self.weighting = weighting
         self.sample_sigma = sampler.sample
+        self.clean_end_policy = getattr(sampler, 'policy', None)
         self.normalizer = normalizer
         self.autocast = autocast
         self.device = device
         self.mask_of = _batch_mask if masked else nothing
-        self.count_of = _mask_count if masked else _image_count
+        self.count_of = _image_count
         self.sigma_gen = torch.Generator().manual_seed(seed_of("sigma", seed, rank))
         self.noise_gen = torch.Generator(device=device).manual_seed(
             seed_of("noise", seed, rank)
@@ -305,14 +540,22 @@ class TrainStep:
         seq = batch.seq
         z0 = batch.latents.float()
         sigma = _move(self.sample_sigma(seq.batch, self.sigma_gen, step), self.device)
-        eps = torch.randn(
-            z0.shape, generator=self.noise_gen, device=self.device, dtype=torch.float32
-        )
+        eps = (self.static_noise.for_batch(batch, self.device) if self.static_noise is not None else
+               image_fixed_noise(batch, self.fixed_noise_seed, self.device)
+               if self.fixed_image_noise else
+               torch.randn(z0.shape, generator=self.noise_gen, device=self.device, dtype=torch.float32))
         z_sigma, target = noise_latents(z0, eps, sigma, seq)
         weight = self.weighting(sigma, batch.weight.float())
-        return Prepared(
-            z_sigma, batch.text, sigma, seq, target, weight, self.mask_of(batch)
-        )
+        text = batch.text
+        if self.positive_contrast_enabled:
+            text = comfy_positive_conditioning(text, self.positive_contrast, self.positive_contrast_blend,
+                                               self.positive_contrast_blend_left, self.positive_contrast_blend_right)
+        return Prepared(z_sigma, text, sigma, seq, target, weight, self.mask_of(batch), getattr(batch, 'reference_latents', None))
+
+    def _predict(self, p):
+        if self.edit_forward is not None:
+            return self.edit_forward(p)
+        return self.backbone(p.z, p.text, p.sigma, p.seq)
 
     def loss(self, pred: Tensor, p: Prepared, denom: Tensor) -> Tensor:
         """Token loss of `pred` for prepared batch `p`, over the step's denominator."""
@@ -322,11 +565,37 @@ class TrainStep:
     def __call__(self, batch: DeviceBatch, denom: Tensor, step: int = 0) -> StepOut:
         p = self.prepare(batch, step)
         self.keep(p, denom)
+        weights = self.caption_priority.at(step) if self.caption_priority else None
+        self._priority_state = (batch, p, denom, step, weights) if weights else None
         if self.composite:
             return self._composite(batch, p, denom, step)
         with self.autocast():
-            pred = self.backbone(p.z, p.text, p.sigma, p.seq)
-        return StepOut(self.loss(pred, p, denom), denom, {"sigma_mean": p.sigma.mean()})
+            pred = self._predict(p)
+        task = self.loss(pred, p, denom)
+        return StepOut(task * (weights['full'] if weights else 1.0), denom, {"sigma_mean": p.sigma.mean()})
+
+    def priority_losses(self):
+        """Yield each additional caption's loss for immediate backward, reusing z/sigma."""
+        state = self._priority_state
+        self._priority_state = None
+        if state is None:
+            return
+        batch, original, denom, step, weights = state
+        for name in ('condensed', 'tags', 'trigger'):
+            coefficient = weights[name]
+            if coefficient <= 0:
+                continue
+            if not batch.priority_text or name not in batch.priority_text:
+                raise ValueError(f'Missing encoded caption priority variant {name}')
+            text, seq = batch.priority_text[name]
+            if self.positive_contrast_enabled:
+                text = comfy_positive_conditioning(text, self.positive_contrast, self.positive_contrast_blend,
+                                                   self.positive_contrast_blend_left, self.positive_contrast_blend_right)
+            p = replace(original, text=text, seq=seq)
+            self.pre_forward(p.sigma, p.seq, step)
+            with self.autocast():
+                pred = self._predict(p)
+            yield name, self.loss(pred, p, denom) * (self.hard_weight * coefficient)
 
     def _composite(
         self, batch: DeviceBatch, p: Prepared, denom: Tensor, step: int
@@ -341,18 +610,53 @@ class TrainStep:
             if self.penalty is not None
             else contextlib.nullcontext()
         )
+        prior_base = None
+        if self.mask_prior_weight and batch.outside_mask is not None and bool(batch.outside_mask.any()):
+            previous = self.mask_prior_adapter.multiplier
+            try:
+                self.mask_prior_adapter.set_multiplier(0.0)
+                with torch.no_grad(), self.autocast():
+                    prior_base = self._predict(p).detach()
+            finally:
+                self.mask_prior_adapter.set_multiplier(previous)
         with collect, self.autocast():
-            pred = self.backbone(p.z, p.text, p.sigma, p.seq)
+            pred = self._predict(p)
         share = self.count_of(batch) / denom
         task = self.loss(pred, p, denom)
-        loss = task * self.hard_weight
+        priority_weight = self.caption_priority.at(step)['full'] if self.caption_priority else 1.0
+        loss = task * self.hard_weight * priority_weight
         probed = {"task": task}
         parts = {"sigma_mean": p.sigma.mean(), "loss_task": (task / share).detach()}
-        if self.teacher is not None:
+        if prior_base is not None:
+            # FizGig's outside prior is MSE even if the main task uses another loss.
+            error = (pred.float() - prior_base.float()).square().mean(-1)
+            prior_sum = (error * batch.outside_mask.float() * p.weight.float().index_select(0, p.seq.seg_img)).sum()
+            prior = self.normalizer(prior_sum, denom)
+            loss = loss + self.mask_prior_weight * prior
+            probed['mask_prior'] = prior
+            parts['loss_mask_prior'] = (prior / share).detach()
+        if self.teacher is not None and self.distill_weight > 0:
             distill = self.distill_loss(pred, batch, p, denom)
             loss = loss + distill * self.distill_weight
             probed["distill"] = distill
             parts["loss_distill"] = (distill / share).detach()
+        if self.sda_enabled:
+            anchor, diversity = self.sda_losses(batch, p, pred)
+            sda = self.sda_anchor_weight * anchor + self.sda_diversity_weight * diversity
+            loss = loss + sda * share
+            probed['sda'] = sda * share
+            parts['loss_sda_anchor'] = anchor.detach()
+            parts['loss_sda_diversity'] = diversity.detach()
+        if self.blank_preserve_weight > 0:
+            blank_loss = self.blank_preservation_loss(p, denom)
+            loss = loss + self.blank_preserve_weight * blank_loss
+            probed['blank_preserve'] = blank_loss
+            parts['loss_blank_preserve'] = (blank_loss / share).detach()
+        if self.dop_weight and batch.dop_text is not None:
+            dop = self.dop_loss(batch, step, denom)
+            loss = loss + self.dop_weight * dop
+            probed['dop'] = dop
+            parts['loss_dop'] = (dop / share).detach()
         if self.penalty is not None:
             penalty, stream, terms = self.penalty.take(p, step)
             loss = loss + penalty * share
@@ -361,6 +665,94 @@ class TrainStep:
         if self.probe is not None and self.probe.due(step):
             parts.update(self.probe.measure(probed))
         return StepOut(loss, denom, parts)
+
+    def dop_loss(self, batch: DeviceBatch, step: int, denom: Tensor) -> Tensor:
+        """Match the original main model on freshly noised trigger-free captions."""
+        p = self.noise(batch, step)
+        text = batch.dop_text
+        if self.positive_contrast_enabled:
+            text = comfy_positive_conditioning(text, self.positive_contrast, self.positive_contrast_blend,
+                                               self.positive_contrast_blend_left, self.positive_contrast_blend_right)
+        p = replace(p, text=text, seq=batch.dop_seq)
+        reference_text = batch.dop_reference_text
+        if self.positive_contrast_enabled:
+            reference_text = comfy_positive_conditioning(reference_text, self.positive_contrast, self.positive_contrast_blend,
+                                                         self.positive_contrast_blend_left, self.positive_contrast_blend_right)
+        reference = replace(p, text=reference_text)
+        previous = self.dop_adapter.multiplier
+        try:
+            self.dop_adapter.set_multiplier(0.0)
+            with torch.no_grad(), self.autocast():
+                target = self._predict(reference).detach()
+        finally:
+            self.dop_adapter.set_multiplier(previous)
+        with self.autocast():
+            pred = self._predict(p)
+        error = (pred.float() - target.float()).square().mean(-1)
+        token_hits = batch.dop_hits.index_select(0, p.seq.seg_img)
+        return self.normalizer((error * token_hits).sum(), denom)
+
+    def blank_preservation_loss(self, p: Prepared, denom: Tensor) -> Tensor:
+        """Match the frozen teacher under an independently encoded empty prompt."""
+        hw = p.seq.hw.detach().cpu()
+        bounds = p.seq.cu_img.detach().cpu()
+        if any(int(bounds[i+1] - bounds[i]) != int(h * w) for i, (h, w) in enumerate(hw.tolist())):
+            raise ValueError('Blank preservation needs full image token grids; disable token dropping')
+        blank = self.blank_embed() if callable(self.blank_embed) else self.blank_embed
+        blank = blank.to(device=p.text.device, dtype=p.text.dtype)
+        if self.positive_contrast_enabled:
+            blank = comfy_positive_conditioning(blank, self.positive_contrast, self.positive_contrast_blend,
+                                                self.positive_contrast_blend_left, self.positive_contrast_blend_right)
+        lengths = torch.full((p.seq.batch,), blank.shape[0], dtype=torch.int64)
+        seq = build_seqinfo(hw, lengths, rope_axes=p.seq.pos_joint.shape[-1]).to(self.device)
+        blank_p = replace(p, text=torch.cat([blank] * p.seq.batch, dim=0), seq=seq)
+        with torch.no_grad():
+            teacher = self.teacher(blank_p).float()
+        with self.autocast():
+            student = self._predict(blank_p).float()
+        loss_sum = self.loss_fn(student, teacher, seq.seg_img, p.weight,
+                                torch.ones_like(p.mask) if p.mask is not None else None)
+        return self.normalizer(loss_sum, denom)
+
+    def sda_losses(self, batch: DeviceBatch, p: Prepared, pred: Tensor):
+        """Frozen-teacher SDA: same image and sigma, independent alternate noise.
+
+        The anchor uses Huber; diversity aligns pooled teacher/student response
+        differences. Teacher predictions are detached and never use student LoHa.
+        """
+        with torch.no_grad():
+            eps = (image_fixed_noise(batch, self.fixed_noise_seed, self.device, 'sda')
+                   if self.fixed_image_noise else
+                   torch.randn(batch.latents.shape, generator=self.noise_gen,
+                               device=self.device, dtype=torch.float32))
+            z_alt, _ = noise_latents(batch.latents.float(), eps, p.sigma, p.seq)
+            alt = replace(p, z=z_alt)
+            base = self.teacher(p).float()
+            teacher_alt = None
+            use_diversity = self.sda_diversity_weight > 0 and float(p.sigma.float().mean()) >= self.sda_skip_threshold
+            if use_diversity:
+                teacher_alt = self.teacher(alt).float()
+        anchor = F.huber_loss(pred.float(), base, delta=self.sda_huber_delta)
+        if not use_diversity:
+            return anchor, pred.new_zeros((), dtype=torch.float32)
+        with self.autocast():
+            pred_alt = self._predict(alt)
+        student_delta = pred_alt.float() - pred.float()
+        teacher_delta = teacher_alt - base
+        bounds = p.seq.cu_img.detach().cpu().tolist()
+        shapes = p.seq.hw.detach().cpu().tolist()
+        similarities = []
+        for i, (height, width) in enumerate(shapes):
+            start, end = bounds[i:i+2]
+            if end - start != height * width:
+                raise ValueError('SDA requires full image token grids; disable token dropping')
+            def pooled(x):
+                x = x[start:end].T.reshape(1, -1, height, width)
+                if min(height, width) < self.sda_pool_kernel:
+                    raise ValueError('SDA_POOL_KERNEL is larger than an image token grid')
+                return F.avg_pool2d(x, self.sda_pool_kernel).flatten(1)
+            similarities.append(F.cosine_similarity(pooled(student_delta), pooled(teacher_delta), dim=1, eps=1e-8))
+        return anchor, (1.0 - torch.cat(similarities)).mean()
 
     def distill_loss(
         self, pred: Tensor, batch: DeviceBatch, p: Prepared, denom: Tensor

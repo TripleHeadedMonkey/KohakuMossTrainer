@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Streamed text-encoder load: the text model is built with its parameters on the meta
 device and filled from the checkpoint's memory-mapped safetensors one module at a
 time, each tensor straight to its home under the plan's placement: the compute
@@ -79,11 +80,12 @@ def _under(key: str, path: str) -> bool:
     return key.startswith(path + ".")
 
 
-def comfy_checkpoint(path: Path, keep: bool) -> TextCheckpoint:
+def comfy_checkpoint(path: Path, keep: bool, config_path: str = "") -> TextCheckpoint:
     """A ComfyUI text-encoder file under the packaged config: its quantized layers kept
     as stored bases (`keep`) or dequantized."""
     files = TextFiles([Path(path)], comfy_text_key)
-    config = packaged_config().text_config
+    config = AutoConfig.from_pretrained(config_path) if config_path else packaged_config()
+    config = getattr(config, "text_config", config)
     ck = TextCheckpoint(str(path), config, files, values=COMFY_VALUES, strict=True)
     for p, layer in comfy_layers(files.keys(), files.get, files.dtype).items():
         ck.owned.update(layer.keys)

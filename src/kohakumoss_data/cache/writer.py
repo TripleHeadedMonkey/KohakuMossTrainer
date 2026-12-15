@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """CacheWriter: the trainer's `on_encoded(hb, latents, text, text_len)` hook for online
 caches; a background thread writes full-value encodings to this rank's shard files
 (`<kind>.r<rank>.kv`). See docs/concepts/data.md#caches."""
@@ -67,6 +68,18 @@ class CacheWriter:
         jobs = latent_jobs + self._take_text(self, hb, text, text_len)
         if jobs:
             self._queue.put(self._to_host(jobs))
+
+    def references(self, hb: HostBatch, latents: Tensor) -> None:
+        """Write full-grid edit references to the same online latent cache."""
+        if 'latent' not in self._paths or not hb.reference_latent_keys:
+            return
+        self.raise_error()
+        sizes = (hb.hw[:, 0].long() * hb.hw[:, 1].long()).tolist()
+        if len(hb.reference_latent_keys) != len(sizes) or latents.shape[0] != sum(sizes):
+            raise ValueError('Reference latent keys and full grids do not match')
+        jobs = [('latent', key, value) for key, value in
+                zip(hb.reference_latent_keys, latents.split(sizes, 0))]
+        self._queue.put(self._to_host(jobs))
 
     def _side(self, device: torch.device):
         stream = self._streams.get(device)

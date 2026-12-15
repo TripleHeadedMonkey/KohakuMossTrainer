@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Knob checks of the training text encoder and VAE placement."""
 
 from kohakumoss.encoders.text.encoder import stored_text_format
@@ -41,6 +42,20 @@ def text_problems(k: dict, arch=arch_of) -> list[str]:
         target = device or "cuda:0"
     problems = text_plan_problems(plan, target, arch=arch)
     problems += stored_text_problems(k, plan)
+    if k.get("PLATO_KEY"):
+        from pathlib import Path
+        if not Path(k["PLATO_KEY"]).is_file():
+            problems.append("PLATO_KEY must be an existing projection file")
+        if not k.get("PLATO_CONFIG") or not Path(k["PLATO_CONFIG"]).is_dir():
+            problems.append("PLATO_CONFIG must be the Qwen3.5-2B config directory")
+        if k.get("TRAIN_QWEN_TEXT") or k.get("QWEN_TEXT_ONLY"):
+            problems.append("PLATO_KEY currently supports only a frozen text encoder")
+        if k.get("TEXT_CACHE") != "off":
+            problems.append("PLATO_KEY currently requires TEXT_CACHE='off' to avoid cache collisions")
+        if k.get("ENCODE_DEVICES") or k.get("PARALLEL") not in (None, "none", "single"):
+            problems.append("PLATO_KEY currently supports the single-device native encoder only")
+    elif k.get("PLATO_CONFIG"):
+        problems.append("PLATO_CONFIG requires PLATO_KEY")
     return [f"TEXT_ENCODE / TEXT_DEVICE: {m}" for m in problems]
 
 

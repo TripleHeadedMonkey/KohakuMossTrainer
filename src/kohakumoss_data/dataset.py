@@ -1,9 +1,11 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """MossDataset: sources + catalog + captions + planner + caches -> HostBatch per index;
 the cache modes, text lengths, text dropout, decoder and write-back are bound at
 construction."""
 
 import math
 import os
+from PIL import Image, ImageOps
 from functools import partial
 
 import numpy as np
@@ -32,7 +34,8 @@ from kohakumoss_data.resolution.keep import keep_indices
 from kohakumoss_data.scan.paths import scan_path
 from kohakumoss_data.scan.runner import scan_catalog
 from kohakumoss_data.scan.walk import rows_of
-from kohakumoss_data.seeds import rng_of
+from kohakumoss_data.seeds import rng_of, text_hash
+from kohakumoss_data.sources.base import file_fingerprint
 from kohakumoss_data.types import HostBatch, PlanItem, RowGeometry
 
 DATASET_KEYS = ("weight", "caption", "loss_weight", "catalog", "import_to")
@@ -257,6 +260,7 @@ class MossDataset:
             max_samples=cfg.max_samples,
             batch_size=cfg.batch_size,
             balance=cfg.grad_acc if cfg.data_balance else 0,
+            reference_tokens=cfg.edit_training,
         )
         kwargs.update(cfg.planner_kwargs)
         return PLANNERS.get(cfg.resolution_mode)(**kwargs)
@@ -335,9 +339,51 @@ class MossDataset:
 
     def pixels(self, item: PlanItem) -> np.ndarray:
         """uint8 [H, W, 3] of `item`: decoded, cropped, resized, flipped."""
+        if getattr(self, 'kandinsky_paths', None):
+            from kohakumoss_data.upscale_cache import read_upscaled
+            upscaled = read_upscaled(self, item)
+            if upscaled is not None:
+                return upscaled
         return self.decode(
             self.open(item.row_id), item.crop_ltrb, item.target_hw, item.flip
         )
+
+    def reference_pixels(self, item: PlanItem) -> np.ndarray:
+        """Reference aligned using the target crop's fractional coordinates."""
+        row = self.catalog[item.row_id]
+        path = row.extra.get('edit_reference')
+        if not path:
+            raise ValueError(f'Row {item.row_id} lacks an edit reference')
+        with Image.open(path) as raw:
+            oriented = ImageOps.exif_transpose(raw)
+            rw, rh = oriented.size
+        left, top, right, bottom = item.crop_ltrb
+        box = (round(left * rw / row.w), round(top * rh / row.h),
+               round(right * rw / row.w), round(bottom * rh / row.h))
+        with open(path, 'rb') as handle:
+            return self.decode(handle.read(), box, item.target_hw, item.flip)
+
+    def reference_latent_key(self, item: PlanItem) -> str:
+        """Reference identity and the target-relative geometry that crops it."""
+        row = self.catalog[item.row_id]
+        path = row.extra['edit_reference']
+        cache = self.latents
+        return text_hash('edit-reference-v1', file_fingerprint(path), row.w, row.h,
+                         item.crop_ltrb, item.target_hw, int(item.flip),
+                         cache.encoder_id, cache.storage, cache.background,
+                         cache.resample, cache.draw)
+
+    def occurrence_caption(self, row_id: int, variant: int, index: int, rank: int) -> str:
+        """Render a training occurrence; the default remains row/variant seeded."""
+        return self.caption(row_id, variant)
+
+    def priority_variants(self, row_id: int) -> dict[str, str]:
+        """Render the structured caption for one catalog row before dropout."""
+        from kohakumoss.training.caption_priority import variants
+        raw = self.catalog[row_id].caption_nl
+        if not raw:
+            raise ValueError('Caption priority requires a full Prompt Poker caption for each image')
+        return variants(raw, self.cfg.caption_priority_trigger)
 
     def materialize(self, index: int, rank: int = 0, world: int = 1) -> HostBatch:
         """The batch `index` of `rank`: captions, text dropout, cache lookups, decode."""
@@ -345,9 +391,22 @@ class MossDataset:
         lf = self.cfg.latent_factor
         drops = [self._drop(index, rank, slot) for slot in range(len(items))]
         captions = [
-            "" if drop else self.caption(it.row_id, it.caption_variant)
+            "" if drop else self.occurrence_caption(it.row_id, it.caption_variant, index, rank)
             for it, drop in zip(items, drops)
         ]
+        priority_prompts = None
+        if self.cfg.caption_priority_schedule:
+            from kohakumoss.training.caption_priority import PrioritySchedule
+            weights = PrioritySchedule(self.cfg.caption_priority_schedule).at(index // max(1, self.cfg.grad_acc))
+            selected = [name for name, weight in weights.items() if weight > 0 and name != 'full']
+            rows = []
+            for it, drop in zip(items, drops):
+                values = self.priority_variants(it.row_id)
+                if weights['trigger'] and not values['trigger']:
+                    raise ValueError('A nonzero trigger priority requires CAPTION_PRIORITY_TRIGGER')
+                rows.append({name: '' if drop else value for name, value in values.items()})
+            captions = [row['full'] for row in rows]
+            priority_prompts = {name: [row[name] for row in rows] for name in selected}
         ids = [it.row_id for it in items]
         grid = [(it.target_hw[0] // lf, it.target_hw[1] // lf) for it in items]
         batch = HostBatch(
@@ -362,9 +421,56 @@ class MossDataset:
             index=index,
             rank=rank,
             text_limit=[it.text_limit for it in items],
+            priority_prompts=priority_prompts,
         )
+        if self.cfg.dop_enabled and (index // max(1, self.cfg.grad_acc)) % self.cfg.dop_every == 0:
+            from kohakumoss_data.dop import pairs_of, without_trigger
+            pairs = pairs_of(self.cfg.dop_trigger, self.cfg.dop_class)
+            dop = [without_trigger(caption, pairs) for caption in captions]
+            if any(value is not None for value in dop):
+                batch.dop_prompts = [value if value is not None else '' for value in dop]
+                batch.dop_hits = torch.tensor([value is not None for value in dop], dtype=torch.float32)
+        if self.cfg.masked_training or self.cfg.element_boost:
+            from kohakumoss_data.region_weights import BoostSchedule, detect_face, detect_element, weights_for_item
+            schedule = (BoostSchedule(self.cfg.element_boost_steps_per_epoch)
+                        if self.cfg.element_boost else None)
+            step = index // max(1, self.cfg.grad_acc)
+            use_boost = schedule is not None and schedule.active(step)
+            maps, outsides = [], []
+            for item, hw, keep in zip(items, grid, batch.img_keep):
+                row = self.catalog[item.row_id]
+                source = self.sources[int(self.catalog.source[item.row_id])]
+                if getattr(source, 'is_edit_pairs', False):
+                    path = row.locator
+                elif hasattr(source, 'path') and os.path.isdir(source.path):
+                    path = os.path.join(source.path, row.locator)
+                else:
+                    raise ValueError('Mask/element training requires filesystem images')
+                face = detect_face(path, self.cfg.element_boost_detector_python) if use_boost and self.cfg.element_boost_area in ('face','head') else None
+                region = detect_element(path, self.cfg.element_boost_detector_python, self.cfg.element_boost_area) if use_boost and self.cfg.element_boost_area not in ('face','head') else None
+                weight, outside = weights_for_item(path, item, hw, (row.w, row.h),
+                    mask_enabled=self.cfg.masked_training, mask_floor=self.cfg.mask_floor,
+                    face_box=face, face_area=self.cfg.element_boost_area,
+                    boost=self.cfg.element_boost_weight, keep=keep, element_map=region, return_outside=True)
+                maps.append(weight)
+                if self.cfg.mask_prior_weight > 0:
+                    outside = torch.zeros_like(weight) if outside is None else outside
+                    outsides.append(outside / outside.mean().clamp_min(1e-8))
+            batch.loss_mask = torch.cat(maps)
+            if outsides:
+                batch.outside_mask = torch.cat(outsides)
         self._fill_latents(self, batch, items)
         self._fill_text(self, batch, captions)
+        if all(getattr(self.sources[int(self.catalog.source[it.row_id])], 'is_edit_pairs', False) for it in items):
+            if self.latents.mode in ('online', 'offline'):
+                batch.reference_latent_keys = [self.reference_latent_key(it) for it in items]
+                found = [self.latents.get(key) for key in batch.reference_latent_keys]
+                if all(value is not None for value in found):
+                    batch.reference_latents = torch.cat(found)
+            if batch.reference_latents is None:
+                batch.reference_pixels = [torch.from_numpy(self.reference_pixels(it)) for it in items]
+        elif any(getattr(self.sources[int(self.catalog.source[it.row_id])], 'is_edit_pairs', False) for it in items):
+            raise ValueError('A batch cannot mix paired-edit and ordinary image samples')
         return batch
 
     @staticmethod

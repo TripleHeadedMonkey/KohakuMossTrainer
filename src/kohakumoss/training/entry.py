@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """`run(globals())`: validate every knob, build in the fixed order, train, export."""
 
 import json
@@ -60,6 +61,7 @@ from kohakumoss.training.build.loop import (
     build_step,
     build_writer,
     fixed_batches,
+    LiveValidationBatches,
     resumed_from,
     validation_data_config,
 )
@@ -250,6 +252,10 @@ def _data(k: dict, layout: Layout, rank: int, world: int, device):
     arch = resolve_config(k["VARIANT"], k["ARCH_OVERRIDES"] or None)
     tokens = LayoutTransform(arch.rope_axes)
     with timed(log, "building the data loader (catalog scan, batch plan)"):
+        if k.get('RESOLUTION_SCHEDULE') or k.get('KANDINSKY_UPSCALE', False):
+            from kohakumoss.training.resolution_feature import build_feature_loader
+            loader = build_feature_loader(k, data_cfg, data_rank, data_world, tokens, device)
+            return kd, tokens, loader
         loader = writer_first(
             rank,
             world,
@@ -283,8 +289,15 @@ def _prewarm(k: dict, built, prec, device, dataset, device_use) -> list:
     with timed(log, f"kernel prewarm on {warm} (fwd + bwd, {prec.compute})"):
         build_prewarm(k, built, prec, device, dataset)(warm)
     if built.teacher is not None:
-        with timed(log, f"teacher kernel prewarm on {warm} (fwd)"):
-            build_teacher_prewarm(k, built.teacher, dataset)(warm)
+        teacher_edit = getattr(built.teacher, 'forward', None) if k.get('EDIT_TRAINING', False) else None
+        if teacher_edit is not None:
+            built.teacher.model.runner.bind(built.teacher.model.layers)
+        try:
+            with timed(log, f"teacher kernel prewarm on {warm} (fwd)"):
+                build_teacher_prewarm(k, built.teacher, dataset)(warm)
+        finally:
+            if teacher_edit is not None:
+                built.teacher.model.runner.bind(teacher_edit.layers)
     decisions.flush("after the kernel prewarm")
     release_workspaces(warm)
     adapters = adapter_prewarm_devices(k, device)
@@ -500,7 +513,8 @@ def _validation_batches(k: dict, built, device, kd, tokens, rank, world) -> list
         world,
         partial(build_loader, validation_data_config(kd), rank, world, tokens),
     )
-    return fixed_batches(
+    make_batches = LiveValidationBatches if k.get('TRAIN_QWEN_TEXT', False) else fixed_batches
+    return make_batches(
         val_loader,
         build_batcher(k, built, device, dataset=val_loader.dataset),
         int(k["VALIDATION"].get("batches", 4)),

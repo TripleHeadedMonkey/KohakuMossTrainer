@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Evaluation callbacks: sample grids and fixed-noise validation loss."""
 
 import json
@@ -121,10 +122,28 @@ class SampleGrid:
         `samples/grid.png`."""
         folder = self.root / f"step_{step:08d}"
         folder.mkdir(parents=True, exist_ok=True)
+        from kohakumoss.training.callbacks.preview_receipt import png_receipt,sample_receipt
+        receipts=[]
+        extension=getattr(self,'preview_format','png')
+        receipt_settings={**self.settings,'preview_weight_file':getattr(self,'preview_weight_file',None)}
         for i, image in enumerate(images):
-            image.save(folder / f"{i:03d}.png")
+            receipt=sample_receipt(step,i,receipt_settings,image.size)
+            if receipt is not None and '_moss_vision_refs' in image.info:
+                receipt['vision_reference_count']=image.info['_moss_vision_refs']
+            receipts.append(receipt)
+            output=folder/f'{i:03d}.{extension}'
+            if extension=='png':
+                image.save(output,pnginfo=png_receipt(receipt))
+            elif extension=='jpg':
+                image.convert('RGB').save(output,quality=95)
+            elif extension=='webp':
+                image.save(output,lossless=True)
+            else:
+                raise ValueError(f'Unsupported preview image extension: {extension}')
         plain = {k: v for k, v in self.settings.items() if _plain(v)}
-        record = {"step": step, **plain}
+        record = {"step": step, **plain,"format":extension}
+        if any(receipts):
+            record["effective_previews"]=receipts
         (folder / "settings.json").write_text(
             json.dumps(record, indent=2, default=str), encoding="utf-8"
         )
@@ -138,9 +157,17 @@ class SampleGrid:
         folders = sorted(p for p in self.root.glob("step_*") if p.is_dir())
         rows, labels = [], []
         for folder in folders:
-            files = sorted(folder.glob("[0-9][0-9][0-9].png"))
-            if files:
-                rows.append([Image.open(f).convert("RGB") for f in files])
+            preferred={}
+            for f in sorted(folder.glob('[0-9][0-9][0-9].*')):
+                if f.suffix in ('.png','.jpg','.webp'):
+                    if f.stem not in preferred or f.stat().st_mtime_ns>preferred[f.stem].stat().st_mtime_ns:
+                        preferred[f.stem]=f
+            if preferred:
+                decoded=[]
+                for f in sorted(preferred.values()):
+                    with Image.open(f) as saved:
+                        decoded.append(saved.convert('RGB'))
+                rows.append(decoded)
                 labels.append(f"step {int(folder.name[5:])}")
         width = min(len(r) for r in rows)
         prompts = list(self.settings.get("prompts") or [])

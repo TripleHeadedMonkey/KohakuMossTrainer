@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Train MOSS-Image (LyCORIS adapters or full finetune). Every knob is a global below.
 
 kogine run scripts/train/moss.py --config configs/moss/recipes/recipes_lora_24g_bf16.py --set LR=2e-4
@@ -16,6 +17,8 @@ VARIANT = "base"  # "base" | "sft" (also picks the ComfyUI DiT file)
 ARCH_OVERRIDES = {}  # MossArchConfig field overrides
 TRANSFORMER = ""  # DiT: "" = WEIGHTS (ComfyUI folder: moss_image_<VARIANT>_int8_convrot, else _bf16; full FT: _bf16 first) | a file name under diffusion_models/ | a path
 TEXT_ENCODER = ""  # "" = <WEIGHTS>/text_encoder (ComfyUI folder: qwen3.5_9b_int8_convrot, else _bf16, else _w4a8_gptq) | a file name under text_encoders/ | a path (Qwen3.5 dir or ComfyUI file)
+PLATO_KEY = ""  # Optional frozen Qwen3.5-2B to MOSS 9B conditioning projection
+PLATO_CONFIG = ""  # Hugging Face Qwen3.5-2B model directory (config and tokenizer)
 TEXT_DEVICE = ""  # GPU the text encoder runs on ("" = the training device); "cpu" only with TEXT_CACHE="offline"
 TEXT_ENCODE = {}  # TextEncoderPlan fields (docs/internals/text-encoder.md):
 #   "memory": "auto" (default: fastest that fits next to the DiT step) | "resident" | "offload" (whole TE in per pass) | "ring" (layer ring; "stream" is accepted too)
@@ -41,6 +44,13 @@ VAE_DTYPE = (
     "auto"  # "auto" (bf16 where the card has it, else fp16) | "bf16" | "fp16" | "fp32"
 )
 TRAIN_TEXT_REFINER = False  # adapters/full FT also on the 2 text-refiner blocks
+TRAIN_QWEN_TEXT = False  # experimental live Qwen 3.5 adapter training
+QWEN_TEXT_ONLY = False
+QWEN_TEXT_ALGO = 'lora'  # lora | loha
+QWEN_TEXT_RANK = 8
+QWEN_TEXT_ALPHA = 8.0
+EDIT_TRAINING = False  # experimental paired edit training using edit_pairs JSONL sources
+EDIT_SAMPLE_IMAGES = ()  # one reference image, or one per sample prompt
 
 # ===================== DATA =====================
 DATASETS = (
@@ -48,6 +58,15 @@ DATASETS = (
 )  # [{"source": "kohya" | "folder" | "jsonl" | "parquet" | "webdataset" | "moss_shard", "path": ..., "weight": 1.0, ...}]
 RESOLUTION_MODE = "resize"  # "resize" (native aspect, area ~= TARGET_AREA) | "bucket" | "shifted_square" | "square_crop"
 TARGET_AREA = 1024 * 1024  # pixels
+RESOLUTION_SCHEDULE = []  # optional zero-based optimizer steps, e.g. [(0, 512), (50, 768), (100, 1024)]
+KANDINSKY_UPSCALE = False  # cache images below their scheduled target before loading the training model
+KANDINSKY_PYTHON = ''  # Optional; supply a local path in the training config.
+KANDINSKY_MODEL = ''  # Optional; supply a local path in the training config.
+KANDINSKY_WEIGHTS = ''  # Optional; supply a local path in the training config.
+KANDINSKY_REVISION = 'local-q8'  # used for cache identity; ignored by the local GGUF loader
+KANDINSKY_CREATIVITY = 1  # 0..8; lower is more conservative
+CAPTION_PRIORITY_SCHEDULE = []  # e.g. [(0, {'full':1}), (50, {'full':1, 'condensed':1, 'tags':1})]
+CAPTION_PRIORITY_TRIGGER = ''  # needed only when the trigger branch has nonzero weight
 SIZE_STEP = 16  # pixel multiple (VAE /8 x patchify 2)
 ASPECT_RANGE = (0.25, 4.0)  # min, max width/height
 UPSCALE = "never"  # "never" | "to_area"
@@ -85,6 +104,24 @@ DATA_SCAN_WORKERS = 8  # worker processes probing image headers on a (re)scan
 DATA_WAIT = 3600.0  # seconds a non-writer rank waits for the catalog writer
 DATA_BALANCE = False  # deal each step's batches to ranks by estimated cost (multi-rank)
 SEED = 0
+FIXED_IMAGE_NOISE = False  # reuse an image-specific noise tensor across training steps
+STATIC_NOISE_FILE = ''  # optional ComfyUI-exported .safetensors noise, reused for every image
+STATIC_NOISE_FIT = 'strict'  # strict | center_crop (never resize or tile noise)
+CLEAN_END_SHARE = ''  # off | P | A:N:B | A:H:B:E | A:H:B:E:R (FizGig syntax)
+CLEAN_END_STEPS_PER_EPOCH = 0  # optimizer steps per epoch; required with CLEAN_END_SHARE
+DOP_ENABLED = False  # differential output preservation on trigger-free captions
+DOP_TRIGGER = ''  # comma-separated triggers
+DOP_CLASS = ''  # replacement class per trigger, one for all, or empty to remove
+DOP_WEIGHT = 1.0
+DOP_EVERY = 1
+MASKED_TRAINING = False  # load <image>-masklabel.png sidecars
+MASK_FLOOR = 0.1  # pixels outside the mask count at least this much
+MASK_PRIOR_WEIGHT = 0.0  # match the original unadapted training model outside masks
+ELEMENT_BOOST = False  # boost detected faces or heads during early training
+ELEMENT_BOOST_AREA = 'head'  # head | face | person | no_clothes | body_clothes | body | clothes | not_faces | background
+ELEMENT_BOOST_WEIGHT = 9.0
+ELEMENT_BOOST_STEPS_PER_EPOCH = 0  # required when ELEMENT_BOOST is enabled
+ELEMENT_BOOST_DETECTOR_PYTHON = ''  # Python from an installed FizGig environment
 
 # ===================== ADAPTER =====================
 ALGO = "lora"  # "lora" | "locon" | "loha" | "lokr" | "oft" | "boft" | "glora" | "ia3" | "dylora" | "tlora" | "full"
@@ -102,7 +139,23 @@ LORAPLUS_RATIO = 1.0  # lr ratio of up / down factors (LoRA+); 1.0 = off
 TRAIN_NORMS = False
 
 # ===================== OBJECTIVE =====================
-TIMESTEP = "moss"  # "moss" | "uniform" | "logit_normal"
+# ComfyUI positive conditioning graph; off leaves original embeddings untouched.
+# blend 0.25 matches the final ConditioningAverage's conditioning_to_strength.
+POSITIVE_CONTRAST_ENABLED = False
+POSITIVE_CONTRAST = 1.5
+POSITIVE_CONTRAST_BLEND = 0.25
+POSITIVE_CONTRAST_BLEND_LEFT = 0.15
+POSITIVE_CONTRAST_BLEND_RIGHT = 0.35
+# Experimental frozen-teacher SDA; TEACHER="weights" uses the starting checkpoint.
+SDA_ENABLED = False
+SDA_ANCHOR_WEIGHT = 1.0
+SDA_DIVERSITY_WEIGHT = 0.1
+SDA_HUBER_DELTA = 0.08
+SDA_POOL_KERNEL = 8
+SDA_SKIP_THRESHOLD = 0.15  # skip diversity below this sigma; 0 disables skipping
+# Match a frozen teacher's prediction for the encoded blank prompt. 0 disables.
+BLANK_PRESERVE_WEIGHT = 0.0
+TIMESTEP = "moss"  # "moss" | "uniform" | "logit_normal" | "aitk_sigmoid" (AI Toolkit sigmoid table + content/style)
 TIMESTEP_KWARGS = {
     "mu": -1.09,
     "s": 0.95,
@@ -134,7 +187,7 @@ TEACHER_PRECISION = "auto"  # teacher base: "auto" | "mxfp8" | "fp8_compute" | .
 TEACHER_STREAM = "compute"  # teacher residual streams: "compute" | "fp32"
 
 # ===================== OPTIM =====================
-OPTIMIZER = "adamw"  # "adamw" | "adamw16" | "adamw8bit" (bitsandbytes) | "adamw8bit_kernel" (KohakuMoss 8-bit kernel) | "muon" | "prodigy" | "schedule_free"
+OPTIMIZER = "adamw"  # "adamw" | "adamw16" | "adamw8bit" | "adamw8bit_kernel" | "muon" | "prodigy" | "schedule_free" | "automagic3"
 OPTIMIZER_KWARGS = {}
 LR = 1e-4
 BETAS = (0.9, 0.95)
@@ -159,7 +212,7 @@ FP16_FIX_KWARGS = (
 )  # e.g. {"c": 1 / 16, "s_attn": 1.0, "s_ffn": 1.0, "eps": "stock"}; base needs c = 1/16
 
 # ===================== MEMORY =====================
-MEMORY_PROFILE = "balanced"  # a catalog profile (kohakumoss-config list; docs/concepts/profiles.md) | "speed" | "balanced" | "low" | "minimal" | "auto" | "manual"
+MEMORY_PROFILE = "balanced"  # catalog profile | speed | balanced | low | minimal | full-preserve | auto | manual
 MEMORY_AUTO_FORCE = False  # "auto" with no profile that fits: False = error, True = run the last one anyway (WARNING)
 STEP_RELEASE = "none"  # between-step release of free cached device memory: "none" (the allocator keeps its cached blocks between steps) | "empty_cache" (every step; synchronises) | N (every N steps)
 # MEMORY_PROFILE="manual": the knobs below set the plan (None = the default in brackets); with a profile they must stay None.

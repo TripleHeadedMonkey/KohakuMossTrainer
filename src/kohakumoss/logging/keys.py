@@ -1,3 +1,4 @@
+# Modified for THM Kohaku Toolkit compatibility; see THM_RUNTIME.md.
 """Metric names: the training metrics a METRICS_LEVEL 'train' row keeps, and the grouped
 name each metric has in wandb (`loss/`, `stream/`, `opt/`, `amp/`, `speed/`, `probe/`;
 every other metric under `detail/`). `metrics.jsonl` keeps the plain names. See
@@ -7,6 +8,17 @@ GROUPED = {
     "loss": "loss/total",
     "loss_task": "loss/flow",
     "loss_distill": "loss/distill",
+    "loss_sda_anchor": "loss/sda_anchor",
+    "loss_sda_diversity": "loss/sda_diversity",
+    "loss_blank_preserve": "loss/blank_preserve",
+    "loss_mask_prior": "loss/mask_prior",
+    "loss_dop": "loss/dop",
+    "loss_caption_condensed": "loss/caption_condensed",
+    "loss_caption_tags": "loss/caption_tags",
+    "loss_caption_trigger": "loss/caption_trigger",
+    "clean_end_share": "schedule/clean_end_share",
+    "clean_end_lr_factor": "schedule/clean_end_lr_factor",
+    "clean_end_lr_setting": "schedule/clean_end_lr_setting",
     "concentration": "loss/concentration",
     "rms_loss": "loss/rms",
     "peak_loss": "loss/peak",
@@ -34,7 +46,7 @@ PROBE_PREFIX = "grad_"
 
 def is_training(name: str) -> bool:
     """Whether a 'train' row keeps metric `name`."""
-    return name in GROUPED or name.startswith(PROBE_PREFIX)
+    return name in GROUPED or name.startswith(PROBE_PREFIX) or name == 'val_loss' or name.startswith('val_loss@')
 
 
 def train_row(metrics: dict) -> dict:
@@ -50,6 +62,8 @@ def logged_name(name: str) -> str:
         return grouped
     if name.startswith(PROBE_PREFIX):
         return f"probe/{name[len(PROBE_PREFIX):]}"
+    if name == 'val_loss' or name.startswith('val_loss@'):
+        return f'validation/{name}'
     return f"detail/{name}"
 
 
