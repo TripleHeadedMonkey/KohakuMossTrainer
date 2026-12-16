@@ -686,7 +686,11 @@ def build_driver(
         count_fn=token_counter(is_masked(k)),
         end_step=parts.trainable.end_step,
     )
-    return layout.driver(ctx, common, accumulate, engine)
+    driver = layout.driver(ctx, common, accumulate, engine)
+    from kohakumoss.training.grouped_feature import parse_views
+    if parse_views(k.get("GROUPED_CAPTION_VIEWS"), k.get("SIZE_STEP", 16)):
+        driver.equal_view_loss = True
+    return driver
 
 
 def fixed_batches(loader, batcher, count: int) -> list:

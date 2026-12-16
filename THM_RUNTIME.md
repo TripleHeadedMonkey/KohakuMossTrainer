@@ -30,3 +30,30 @@ Edit the native config rather than the web bridge for these settings:
 Start with a small scratch dataset. Try an uninterrupted run and a stop/restart on the same config before trusting a new combination. Consult `scripts/train/moss.py` for the complete setting declarations; combining individually supported options does not prove they work together.
 
 Useful browser-independent features should land as native settings and tests. Keep the queue, job-form migration, and web preview controls in the separate Toolkit. Toolkit-only adapters, including the scalar UIntX adapter and several stock loss/optimizer translators, should not be assumed to have matching standalone config flags until ported and validated here.
+
+## Grouped multi-resolution captions
+
+This opt-in Base LoRA feature processes three resolutions of the **same source crop**
+sequentially, then makes one non-fused AdamW optimizer update. Each view contributes
+one third of its mean loss rather than being weighted by its pixel count. Example:
+
+```python
+TARGET_AREA = 768**2
+GROUPED_CAPTION_VIEWS = {"enabled": True, "views": [
+    {"resolution": 384, "caption": "tags"},
+    {"resolution": 576, "caption": "condensed"},
+    {"resolution": 768, "caption": "original"},
+]}
+```
+
+Use one GPU, native Base LoRA, BF16 MSE, batch size 1, gradient accumulation 3,
+square crop, count batching, zero workers/dropout, and text/latent caching off.
+The first supported profile does not combine this with separate caption priority
+or resolution scheduling, auxiliary objectives, fused updates, or compilation.
+The two smaller sizes must be distinct and below the job target. Input is a
+structured Prompt Poker caption; the hybrid tag vocabulary is deliberately limited.
+
+For a deliberate caption-only remap at checkpoint resume, set
+`ALLOW_GROUPED_CAPTION_REASSIGN = True` and keep all three resolutions unchanged.
+The checkpoint records the change and retains optimizer and loader state. Leaving
+the feature off preserves existing training behavior.

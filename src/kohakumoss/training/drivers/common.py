@@ -78,12 +78,13 @@ def micro_steps(
     join = getattr(ema, "join", nothing)
     out = None
     sums: dict = {}
-    for hb, last in zip(group, lasts):
+    batch_denoms = denom if isinstance(denom, tuple) else (denom,) * len(group)
+    for hb, last, batch_denom in zip(group, lasts, batch_denoms, strict=True):
         with phase(DATA):
             batch = batcher(hb)
         with accumulate(last):
             with phase(FORWARD):
-                out = step(batch, denom, index)
+                out = step(batch, batch_denom, index)
             join()
             with phase(BACKWARD):
                 bundle.backward(out.loss)
@@ -159,10 +160,13 @@ class Parts:
         self.step = step
         self.loader = loader
         self.extra = extra
+        self.grouped_caption_history = []
 
     def __call__(self, state: TrainState) -> dict:
         from kohakumoss.training.contrast_schedule import KEY
         recipe = getattr(self.step, 'contrast_recipe', dict)() or None
+        from kohakumoss.training.grouped_checkpoint import KEY as GROUPED_KEY, HISTORY
+        group_recipe = getattr(self.step, 'grouped_caption_recipe', None)
         return {
             "trainable": self.trainable.state_dict(),
             "trainable_meta": self.trainable.state_metadata(),
@@ -180,6 +184,8 @@ class Parts:
                 "text_tokens": state.text_tokens,
                 **self.extra(),
                 **({KEY: recipe} if recipe is not None else {}),
+                **({GROUPED_KEY: group_recipe, HISTORY: list(self.grouped_caption_history)}
+                   if group_recipe is not None else {}),
             },
         }
 
@@ -187,6 +193,15 @@ class Parts:
         from kohakumoss.training.contrast_schedule import KEY, require_same_recipe
         recipe = getattr(self.step, 'contrast_recipe', dict)() or None
         require_same_recipe(ckpt["state"].get(KEY), recipe)
+        from kohakumoss.training.grouped_checkpoint import KEY as GROUPED_KEY, HISTORY, require_same_grouped_recipe
+        st = ckpt["state"]
+        previous, current = st.get(GROUPED_KEY), getattr(self.step, 'grouped_caption_recipe', None)
+        reassigned = require_same_grouped_recipe(
+            previous, current, allow_reassign=getattr(self.step, 'allow_grouped_caption_reassign', False))
+        history = list(st.get(HISTORY, []))
+        if reassigned:
+            history.append({"after_step": int(st["step"]), "previous": previous, "current": current})
+        self.grouped_caption_history = history
         self.trainable.load_state_dict(ckpt["trainable"])
         self.ema.load_state_dict(ckpt["ema"])
         self.bundle.load_state_dict(ckpt["optim"])

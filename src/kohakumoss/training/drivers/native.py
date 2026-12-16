@@ -50,8 +50,10 @@ class NativeDriver:
         accumulate: Callable = no_accumulate,
         count_fn: Callable = image_token_count,
         end_step: Callable[[], None] = nothing,
+        equal_view_loss: bool = False,
     ):
         self.end_step = end_step
+        self.equal_view_loss = equal_view_loss
         self.steps = steps
         self.grad_acc = grad_acc
         self.batcher = batcher
@@ -92,6 +94,9 @@ class NativeDriver:
     ):
         """Forward + backward of one optimiser step's micro-batches; the last StepOut."""
         denom = self.normalizer.denominator(count, self.device)
+        if self.equal_view_loss:
+            from kohakumoss.training.grouped_view_loss import view_denominators
+            denom = view_denominators(group, self.count_fn, self.normalizer, self.device)
         return micro_steps(
             step,
             self.batcher,

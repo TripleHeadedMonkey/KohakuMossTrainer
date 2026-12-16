@@ -72,6 +72,7 @@ KNOWN = frozenset(
     VAE_ENCODE VAE_DTYPE ENCODE_DEVICES ENCODE_DEPTH ENCODE_CHUNK TRAIN_TEXT_REFINER DATASETS
     RESOLUTION_MODE TARGET_AREA SIZE_STEP ASPECT_RANGE UPSCALE MAX_TOKENS BATCH_SIZE
     RESOLUTION_SCHEDULE KANDINSKY_UPSCALE KANDINSKY_MODEL KANDINSKY_REVISION KANDINSKY_CREATIVITY KANDINSKY_PYTHON KANDINSKY_WEIGHTS
+    GROUPED_CAPTION_VIEWS ALLOW_GROUPED_CAPTION_REASSIGN
     CAPTION_PRIORITY_SCHEDULE CAPTION_PRIORITY_TRIGGER
     CAPTION TEXT_DROP LATENT_CACHE TEXT_CACHE CACHE_DTYPE CACHE_DIR CAPTION_VARIANTS FLIP
     NUM_WORKERS SEED ALGO PRESET DIM ALPHA ALGO_KWARGS DORA DORA_DETACH DROPOUT
@@ -218,7 +219,8 @@ def _device_problems(k: dict) -> list[str]:
 def _value_problems(k: dict) -> list[str]:
     """Names, registries and plain value ranges."""
     from kohakumoss.training.resolution_feature import feature_problems
-    p = feature_problems(k)
+    from kohakumoss.training.grouped_feature import problems as grouped_problems
+    p = feature_problems(k) + grouped_problems(k)
     max_text_length = k.get("TEXT_MAX_LENGTH", 4096)
     if type(max_text_length) is not int or not 16 <= max_text_length <= 32768:
         p.append("TEXT_MAX_LENGTH must be an integer between 16 and 32768")
@@ -462,6 +464,13 @@ def plan_problems(k: dict, plan: MemoryPlan) -> list[str]:
         p.append('Automagic3 requires non-fused updates and no gradient offload in this experimental integration')
     if k.get('POSITIVE_CONTRAST_SCHEDULE') and (plan.fused_step or plan.grad_offload or plan.compile != "off"):
         p.append('POSITIVE_CONTRAST_SCHEDULE requires non-fused updates, no gradient offload, and no model compilation')
+    from kohakumoss.training.grouped_feature import parse_views
+    try:
+        grouped_active = bool(parse_views(k.get("GROUPED_CAPTION_VIEWS"), k.get("SIZE_STEP", 16)))
+    except (ValueError, TypeError):
+        grouped_active = False  # diagnosed by _value_problems
+    if grouped_active and (plan.fused_step or plan.grad_offload or plan.compile != "off"):
+        p.append("Grouped captions require ordinary optimizer updates, no gradient offload and no model compilation")
     if k.get('CAPTION_PRIORITY_SCHEDULE') and plan.fused_step:
         p.append('Caption priority requires an optimizer that updates only after all caption backwards')
     opt = k["OPTIMIZER"]

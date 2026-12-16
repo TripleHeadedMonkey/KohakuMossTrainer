@@ -252,6 +252,10 @@ def _data(k: dict, layout: Layout, rank: int, world: int, device):
     arch = resolve_config(k["VARIANT"], k["ARCH_OVERRIDES"] or None)
     tokens = LayoutTransform(arch.rope_axes)
     with timed(log, "building the data loader (catalog scan, batch plan)"):
+        from kohakumoss.training.grouped_feature import parse_views
+        if parse_views(k.get("GROUPED_CAPTION_VIEWS"), data_cfg.size_step):
+            from kohakumoss.training.grouped_feature import build_loader as build_grouped_loader
+            return kd, tokens, build_grouped_loader(data_cfg, k["GROUPED_CAPTION_VIEWS"], data_rank, data_world, tokens)
         if k.get('RESOLUTION_SCHEDULE') or k.get('KANDINSKY_UPSCALE', False):
             from kohakumoss.training.resolution_feature import build_feature_loader
             loader = build_feature_loader(k, data_cfg, data_rank, data_world, tokens, device)
@@ -384,6 +388,9 @@ def worker(
         forward=hooks.forward,
         recorder=recorder,
     )
+    from kohakumoss.training.grouped_checkpoint import grouped_recipe
+    step.grouped_caption_recipe = grouped_recipe(k.get("GROUPED_CAPTION_VIEWS"), k.get("SIZE_STEP", 16))
+    step.allow_grouped_caption_reassign = k.get("ALLOW_GROUPED_CAPTION_REASSIGN", False)
     resumed = resumed_from(k, output_dir) is not None
     bundle, accumulate = build_optim(k, built, device, prec, hooks, keep, resumed)
     if objective is not None:
