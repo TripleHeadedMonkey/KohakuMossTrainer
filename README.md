@@ -465,4 +465,4 @@ its name. Models, adapters and images you train or generate with it are not affe
 
 [Sign up for Runpod via THM](https://runpod.io?ref=89cf2uc8). This is a referral link: THM may receive a reward if you sign up and make qualifying purchases. The referral is optional and separate from deploying the template.
 
-**Cloud deployment:** the [Runpod setup guide](https://github.com/TripleHeadedMonkey/THM-Kohaku-Toolkit/blob/cloud/runpod-preview/cloud/README.md) covers the current private template. The Runpod referral above is a signup link, not a template link.
+**Cloud deployment:** see the [Runpod setup guide](https://github.com/TripleHeadedMonkey/THM-Kohaku-Toolkit/blob/cloud/runpod-preview/cloud/README.md) and open the [public THM Runpod template](https://console.runpod.io/hub/template/n2jyvfv6dz?ref=89cf2uc8) (THM referral link; [without referral](https://console.runpod.io/hub/template/n2jyvfv6dz)).
