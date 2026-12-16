@@ -161,6 +161,8 @@ class Parts:
         self.extra = extra
 
     def __call__(self, state: TrainState) -> dict:
+        from kohakumoss.training.contrast_schedule import KEY
+        recipe = getattr(self.step, 'contrast_recipe', dict)() or None
         return {
             "trainable": self.trainable.state_dict(),
             "trainable_meta": self.trainable.state_metadata(),
@@ -177,10 +179,14 @@ class Parts:
                 "joint_sq": state.joint_sq,
                 "text_tokens": state.text_tokens,
                 **self.extra(),
+                **({KEY: recipe} if recipe is not None else {}),
             },
         }
 
     def restore(self, ckpt: dict, state: TrainState) -> None:
+        from kohakumoss.training.contrast_schedule import KEY, require_same_recipe
+        recipe = getattr(self.step, 'contrast_recipe', dict)() or None
+        require_same_recipe(ckpt["state"].get(KEY), recipe)
         self.trainable.load_state_dict(ckpt["trainable"])
         self.ema.load_state_dict(ckpt["ema"])
         self.bundle.load_state_dict(ckpt["optim"])

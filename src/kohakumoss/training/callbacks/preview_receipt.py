@@ -36,6 +36,8 @@ def sample_receipt(step, index, settings, size):
              'shift_applied':None if sigmas is not None else settings['shift'],
              'unconditional_skip_layers':list(skip or []) if cfg!=1. else [],
              'reference_count':refs}
+    if 'positive_contrast' in settings:
+        receipt['positive_contrast'] = settings['positive_contrast']
     weights=settings.get('preview_weight_file')
     if weights:
         receipt['weight_file']=PureWindowsPath(weights).name

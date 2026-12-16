@@ -87,6 +87,8 @@ class SampleGrid:
         modes: tuple[Callable, Callable],
         columns: int = 0,
         at_start: bool = False,
+        contrast_schedule=None,
+        contrast_blend=None,
     ):
         self.at_start = at_start
         self.every = every
@@ -97,6 +99,8 @@ class SampleGrid:
         self.model = model
         self.eval_mode, self.train_mode = modes
         self.columns = columns
+        self.contrast_schedule = contrast_schedule
+        self.contrast_blend = contrast_blend
 
     @torch.no_grad()
     def on_step_end(self, state: TrainState, out) -> None:
@@ -104,7 +108,10 @@ class SampleGrid:
         self.eval_mode()
         self.model.eval()
         try:
-            images = self.pipeline(**self.settings)
+            settings = self.settings
+            if self.contrast_schedule is not None:
+                settings = {**settings, '_positive_contrast_checkpoint_step': state.step}
+            images = self.pipeline(**settings)
         finally:
             self.model.train(was_training)
             self.train_mode()
@@ -126,6 +133,11 @@ class SampleGrid:
         receipts=[]
         extension=getattr(self,'preview_format','png')
         receipt_settings={**self.settings,'preview_weight_file':getattr(self,'preview_weight_file',None)}
+        if self.contrast_schedule is not None:
+            receipt_settings['positive_contrast'] = {
+                'strength': self.contrast_schedule.at(step),
+                'blend': list(self.contrast_blend),
+            }
         for i, image in enumerate(images):
             receipt=sample_receipt(step,i,receipt_settings,image.size)
             if receipt is not None and '_moss_vision_refs' in image.info:
@@ -142,6 +154,8 @@ class SampleGrid:
                 raise ValueError(f'Unsupported preview image extension: {extension}')
         plain = {k: v for k, v in self.settings.items() if _plain(v)}
         record = {"step": step, **plain,"format":extension}
+        if 'positive_contrast' in receipt_settings:
+            record['positive_contrast'] = receipt_settings['positive_contrast']
         if any(receipts):
             record["effective_previews"]=receipts
         (folder / "settings.json").write_text(

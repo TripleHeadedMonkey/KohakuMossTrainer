@@ -143,6 +143,8 @@ TRAIN_NORMS = False
 # blend 0.25 matches the final ConditioningAverage's conditioning_to_strength.
 POSITIVE_CONTRAST_ENABLED = False
 POSITIVE_CONTRAST = 1.5
+# Optional [completed_optimizer_step, strength] keyframes; empty preserves scalar behavior.
+POSITIVE_CONTRAST_SCHEDULE = ()
 POSITIVE_CONTRAST_BLEND = 0.25
 POSITIVE_CONTRAST_BLEND_LEFT = 0.15
 POSITIVE_CONTRAST_BLEND_RIGHT = 0.35

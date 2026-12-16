@@ -19,6 +19,7 @@ Edit the native config rather than the web bridge for these settings:
 | Native feature | Settings in the training script |
 | --- | --- |
 | Schedule the training resolution | `RESOLUTION_SCHEDULE`, for example `[(0, 512), (50, 768)]`. Entries are zero-based optimizer steps and target sizes. |
+| Schedule positive conditioning contrast | [Fixed contrast keyframes](docs/guides/fixed-contrast-schedule.md) for the verified ordinary Base profile. |
 | Choose caption priorities by phase | `CAPTION_PRIORITY_SCHEDULE`; set `CAPTION_PRIORITY_TRIGGER` when a trigger branch has positive weight. |
 | Train using mask sidecars | `MASKED_TRAINING`, `MASK_FLOOR`, and optional `MASK_PRIOR_WEIGHT`. Sidecars are named `<image>-masklabel.png`. |
 | Differential output preservation | `DOP_ENABLED`, `DOP_TRIGGER`, `DOP_CLASS`, `DOP_WEIGHT`, and `DOP_EVERY`. |

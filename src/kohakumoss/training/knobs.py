@@ -98,7 +98,7 @@ KNOWN = frozenset(
     INIT_FROM WD_TARGET TEACHER TEACHER_PRECISION TEACHER_STREAM DISTILL_WEIGHT
     DISTILL_WEIGHTING HARD_WEIGHT OUTLIER_DECAY
     PLATO_KEY PLATO_CONFIG
-    POSITIVE_CONTRAST_ENABLED POSITIVE_CONTRAST POSITIVE_CONTRAST_BLEND
+    POSITIVE_CONTRAST_ENABLED POSITIVE_CONTRAST POSITIVE_CONTRAST_BLEND POSITIVE_CONTRAST_SCHEDULE
     POSITIVE_CONTRAST_BLEND_LEFT POSITIVE_CONTRAST_BLEND_RIGHT
     SDA_ENABLED SDA_ANCHOR_WEIGHT SDA_DIVERSITY_WEIGHT SDA_HUBER_DELTA SDA_POOL_KERNEL SDA_SKIP_THRESHOLD
     BLANK_PRESERVE_WEIGHT TRAIN_QWEN_TEXT QWEN_TEXT_ONLY QWEN_TEXT_ALGO QWEN_TEXT_RANK QWEN_TEXT_ALPHA QWEN_TEXT_LR EDIT_TRAINING EDIT_SAMPLE_IMAGES FIXED_IMAGE_NOISE STATIC_NOISE_FILE STATIC_NOISE_FIT
@@ -289,6 +289,8 @@ def _value_problems(k: dict) -> list[str]:
         value = k.get(name, default)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= maximum:
             p.append(f"{name} must be a finite number from 0 to {maximum}, got {value!r}")
+    from kohakumoss.training.contrast_schedule import schedule_problems
+    p += schedule_problems(k)
     if k["VARIANT"] not in PRESETS:
         p.append(f"VARIANT={k['VARIANT']!r} not in {sorted(PRESETS)}")
     if not k["WEIGHTS"]:
@@ -458,6 +460,8 @@ def plan_problems(k: dict, plan: MemoryPlan) -> list[str]:
         p.append("AdamW AMSGrad requires device-resident optimizer state")
     if k.get('OPTIMIZER') == 'automagic3' and (plan.fused_step or plan.grad_offload):
         p.append('Automagic3 requires non-fused updates and no gradient offload in this experimental integration')
+    if k.get('POSITIVE_CONTRAST_SCHEDULE') and (plan.fused_step or plan.grad_offload or plan.compile != "off"):
+        p.append('POSITIVE_CONTRAST_SCHEDULE requires non-fused updates, no gradient offload, and no model compilation')
     if k.get('CAPTION_PRIORITY_SCHEDULE') and plan.fused_step:
         p.append('Caption priority requires an optimizer that updates only after all caption backwards')
     opt = k["OPTIMIZER"]

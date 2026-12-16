@@ -465,6 +465,7 @@ class TrainStep:
         static_noise_file: str = '',
         static_noise_fit: str = 'strict',
         caption_priority_schedule=None,
+        positive_contrast_schedule=None,
     ):
         from kohakumoss.training.caption_priority import PrioritySchedule
         self.caption_priority = PrioritySchedule(caption_priority_schedule) if caption_priority_schedule else None
@@ -495,6 +496,7 @@ class TrainStep:
             raise ValueError('SDA requires a frozen teacher')
         self.positive_contrast_enabled = positive_contrast_enabled
         self.positive_contrast = positive_contrast
+        self.positive_contrast_schedule = positive_contrast_schedule
         self.positive_contrast_blend = positive_contrast_blend
         self.positive_contrast_blend_left = positive_contrast_blend_left
         self.positive_contrast_blend_right = positive_contrast_blend_right
@@ -534,6 +536,15 @@ class TrainStep:
         self.pre_forward(p.sigma, p.seq, step)
         return p
 
+    def contrast_recipe(self):
+        schedule = self.positive_contrast_schedule
+        return schedule.identity(self.positive_contrast_blend, self.positive_contrast_blend_left,
+                                 self.positive_contrast_blend_right) if schedule is not None else None
+
+    def contrast_at(self, completed_step):
+        schedule = self.positive_contrast_schedule
+        return self.positive_contrast if schedule is None else schedule.at(completed_step)
+
     def noise(self, batch: DeviceBatch, step: int) -> Prepared:
         """Model inputs, velocity target, per-sample loss weight; the adapter step
         state is left to the caller (pipelines install it per micro-batch)."""
@@ -548,7 +559,7 @@ class TrainStep:
         weight = self.weighting(sigma, batch.weight.float())
         text = batch.text
         if self.positive_contrast_enabled:
-            text = comfy_positive_conditioning(text, self.positive_contrast, self.positive_contrast_blend,
+            text = comfy_positive_conditioning(text, self.contrast_at(step), self.positive_contrast_blend,
                                                self.positive_contrast_blend_left, self.positive_contrast_blend_right)
         return Prepared(z_sigma, text, sigma, seq, target, weight, self.mask_of(batch), getattr(batch, 'reference_latents', None))
 
@@ -568,11 +579,15 @@ class TrainStep:
         weights = self.caption_priority.at(step) if self.caption_priority else None
         self._priority_state = (batch, p, denom, step, weights) if weights else None
         if self.composite:
-            return self._composite(batch, p, denom, step)
-        with self.autocast():
-            pred = self._predict(p)
-        task = self.loss(pred, p, denom)
-        return StepOut(task * (weights['full'] if weights else 1.0), denom, {"sigma_mean": p.sigma.mean()})
+            out = self._composite(batch, p, denom, step)
+        else:
+            with self.autocast():
+                pred = self._predict(p)
+            task = self.loss(pred, p, denom)
+            out = StepOut(task * (weights['full'] if weights else 1.0), denom, {"sigma_mean": p.sigma.mean()})
+        if self.positive_contrast_schedule is not None:
+            out.metrics['positive_contrast_strength'] = p.sigma.new_tensor(self.contrast_at(step))
+        return out
 
     def priority_losses(self):
         """Yield each additional caption's loss for immediate backward, reusing z/sigma."""

@@ -127,6 +127,7 @@ def build_step(
     stream_penalty = build_penalty(k, built.backbone) if penalty else None
     if stream_penalty is not None and getattr(built, 'edit_forward', None) is not None:
         built.edit_forward.penalty = stream_penalty
+    from kohakumoss.training.contrast_schedule import from_knobs
     return TrainStep(
         backbone=built.backbone if forward is None else forward,
         loss_fn=loss,
@@ -144,6 +145,7 @@ def build_step(
         probe=build_probe(k, built.backbone) if penalty else None,
         positive_contrast_enabled=k.get("POSITIVE_CONTRAST_ENABLED", False),
         positive_contrast=k.get("POSITIVE_CONTRAST", 1.5),
+        positive_contrast_schedule=from_knobs(k),
         positive_contrast_blend=k.get("POSITIVE_CONTRAST_BLEND", 0.25),
         positive_contrast_blend_left=k.get("POSITIVE_CONTRAST_BLEND_LEFT", 0.15),
         positive_contrast_blend_right=k.get("POSITIVE_CONTRAST_BLEND_RIGHT", 0.35),
@@ -392,10 +394,12 @@ class PipelineImages:
     missing kernel configs up to the end of its first sampler step
     (`window.tuning_window`); later calls time nothing."""
 
-    def __init__(self, pipe, autocast=contextlib.nullcontext, positive_contrast=None, live_text=None, static_noise=None):
+    def __init__(self, pipe, autocast=contextlib.nullcontext, positive_contrast=None, live_text=None,
+                 static_noise=None, positive_contrast_schedule=None):
         self.pipe = pipe
         self.autocast = autocast
         self.positive_contrast = positive_contrast
+        self.positive_contrast_schedule = positive_contrast_schedule
         self.live_text = live_text
         self.static_noise = static_noise
         self._run = PipelineImages._first
@@ -411,6 +415,7 @@ class PipelineImages:
             return self._later(**settings)
 
     def _later(self, **settings) -> list:
+        contrast_step = settings.pop('_positive_contrast_checkpoint_step', None)
         settings.pop('static_noise_file', None)
         settings.pop('static_noise_fit', None)
         if self.static_noise is not None:
@@ -426,6 +431,8 @@ class PipelineImages:
             if embeds is None:
                 embeds = self.pipe.encode(settings["prompts"])
             contrast, blend, left, right = self.positive_contrast
+            if self.positive_contrast_schedule is not None:
+                contrast = self.positive_contrast_schedule.at(contrast_step)
             settings["prompt_embeds"] = [
                 comfy_positive_conditioning(x, contrast, blend, left, right) for x in embeds
             ]
@@ -523,7 +530,9 @@ def build_callbacks(
     cbs += release_callbacks(device, rows, k["STEP_RELEASE"], level != "train")
     cbs += vram_metric_callbacks(level, rows, timeline, device_use)
     if k["SAMPLE_EVERY"] > 0 and is_main:
+        from kohakumoss.training.contrast_schedule import from_knobs
         from kohakumoss.training.step import ImportedNoise
+        contrast_schedule = from_knobs(k)
         static_noise = ImportedNoise(k['STATIC_NOISE_FILE'], k.get('STATIC_NOISE_FIT', 'strict')) if k.get('STATIC_NOISE_FILE') else None
         contrast = ((k.get("POSITIVE_CONTRAST", 1.5), k.get("POSITIVE_CONTRAST_BLEND", 0.25),
                      k.get("POSITIVE_CONTRAST_BLEND_LEFT", 0.15), k.get("POSITIVE_CONTRAST_BLEND_RIGHT", 0.35))
@@ -541,7 +550,7 @@ def build_callbacks(
             )
             preview = PipelineImages(pipe, autocast, positive_contrast=contrast,
                      live_text=built.text_encoder if k.get('TRAIN_QWEN_TEXT', False) else None,
-                     static_noise=static_noise)
+                     static_noise=static_noise, positive_contrast_schedule=contrast_schedule)
         cbs.append(
             SampleGrid(
                 k["SAMPLE_EVERY"],
@@ -553,6 +562,8 @@ def build_callbacks(
                 modes,
                 k.get("SAMPLE_COLUMNS", 0),
                 k.get("SAMPLE_AT_START", False),
+                contrast_schedule=contrast_schedule,
+                contrast_blend=contrast[1:] if contrast_schedule is not None else None,
             )
         )
         cbs[-1].preview_weight_file=k.get("WEIGHTS")
