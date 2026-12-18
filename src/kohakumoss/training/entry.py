@@ -110,6 +110,8 @@ def run(g: dict):
     shutdown.install()
     setup()
     k = check(g)
+    if k.get("TRAIN_ATTENTION_BACKEND") == "efficient_strict":
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     if k["ENCODE_DEVICES"] and not initialized():
         return run_fed(k)
     if layout_of(k).spawns and not initialized():
@@ -450,7 +452,16 @@ def worker(
     resume = ckpt.resolve(k["RESUME"])
     if resume is not None:
         log.info(f"resuming from {resume}")
-        parts.restore(ckpt.load(resume), state)
+        from kohakumoss_kernels.reference_attention import check_checkpoint_attention
+
+        saved = ckpt.load(resume)
+        attention_change = check_checkpoint_attention(k, saved["state"])
+        parts.restore(saved, state)
+        if attention_change is not None:
+            before, after = attention_change
+            log.info(f"explicit checkpoint attention change: {before} -> {after}; "
+                     "bit-for-bit continuation is not expected")
+        del saved
         built.engines.after_restore()
         logger.resume_at(state.step)
     driver = build_driver(
@@ -458,9 +469,11 @@ def worker(
     )
     log.info(f"training from step {state.step} to {k['STEPS']}")
     try:
-        from kohakumoss_kernels.reference_attention import training_reference_attention
-        reference = k.get("OPTIMIZER") == "adafactor_bf16_full" and k.get("STREAM") == "swap"
-        with bars(), training_reference_attention(reference):
+        from kohakumoss_kernels.reference_attention import attention_policy, training_attention
+        policy = attention_policy(k)
+        if k.get("TRAIN_ATTENTION_BACKEND", "preset") != "preset":
+            log.info(f"training attention: {policy} (diffusion model only)")
+        with bars(), training_attention(policy):
             driver.run(step, loader, bundle, ema, state)
         if writer is not None:
             writer.close()
@@ -535,7 +548,10 @@ def _parts(ctx: RunContext, live: tuple, names) -> Parts:
     loader)."""
 
     def extra() -> dict:
-        return {"world": ctx.world}
+        from kohakumoss_kernels.reference_attention import ATTENTION_POLICY_KEY, checkpoint_attention_tag
+
+        tag = checkpoint_attention_tag(ctx.k)
+        return {"world": ctx.world, **({ATTENTION_POLICY_KEY: tag} if tag is not None else {})}
 
     return ctx.layout.parts(ctx, (ctx.built.trainable, *live), names, extra)
 

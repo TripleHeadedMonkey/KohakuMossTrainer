@@ -84,7 +84,7 @@ KNOWN = frozenset(
     DDP_BACKEND DDP_REDUCE_DTYPE DDP_BUCKET_MB DIST_TIMEOUT DIST_GATE_TIMEOUT DIST_BIND
     CHECKPOINT STREAM STREAM_RESIDENT PINNED ACT_OFFLOAD OPTIM_STATE GRAD_OFFLOAD
     FUSED_STEP BASE_PRECISION FP8_RECIPE FP8_DGRAD INT8_COMPUTE INT8_DGRAD
-    MICROBATCHES KERNELS TUNE RETUNE_STEPS COMPILE DRIVER STEPS GRAD_ACC OUTPUT_DIR RUN_NAME LOGGER
+    MICROBATCHES KERNELS TRAIN_ATTENTION_BACKEND ALLOW_RESUME_ATTENTION_CHANGE TUNE RETUNE_STEPS COMPILE DRIVER STEPS GRAD_ACC OUTPUT_DIR RUN_NAME LOGGER
     LOG_EVERY METRICS_EVERY PROGRESS SAMPLE_PROMPTS SAMPLE_EVERY SAMPLE_STEPS SAMPLE_CFG SAMPLE_SHIFT
     SAMPLE_SKIP_LAYERS SAMPLE_SIZE SAMPLE_SEEDS VALIDATE_EVERY VALIDATION SAVE_EVERY
     SAVE_MINUTES KEEP_LAST FINAL_CHECKPOINT RESUME EXPORT_FORMATS SAVE_FORMAT SAVE_MERGED SAVE_FUSED_QKV
@@ -580,6 +580,18 @@ def _memory_problems(k: dict) -> list[str]:
                 "MEMORY_PROFILE='auto': no profile runs with these knobs: "
                 + "; ".join(errors + [m for q in plans for m in plan_problems(k, q)])
             )
+    from kohakumoss_kernels.reference_attention import ATTENTION_POLICIES
+    attention = k.get("TRAIN_ATTENTION_BACKEND", "preset")
+    if attention not in ATTENTION_POLICIES:
+        raise ValueError("Unknown TRAIN_ATTENTION_BACKEND; use " + ", ".join(ATTENTION_POLICIES))
+    allow_attention_change = k.get("ALLOW_RESUME_ATTENTION_CHANGE", False)
+    if type(allow_attention_change) is not bool:
+        raise ValueError("ALLOW_RESUME_ATTENTION_CHANGE must be a boolean")
+    if attention != "preset" or allow_attention_change:
+        if k["ALGO"] != "full" or k["DRIVER"] != "native" or k["PARALLEL"] != "none" or len(k["DEVICES"]) != 1:
+            raise ValueError("Locked training attention requires single-device native Full Model training.")
+        if k["KERNELS"].get("attention_varlen", "eager") != "eager":
+            raise ValueError("A PyTorch training attention policy cannot override a separately pinned attention kernel.")
     bad_ops = sorted(set(k["KERNELS"]) - set(kernel_ops.ALL) - {"lycoris"})
     if bad_ops:
         p.append(f"KERNELS has unknown ops {bad_ops}")

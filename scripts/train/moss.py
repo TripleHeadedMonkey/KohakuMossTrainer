@@ -264,6 +264,8 @@ DIST_GATE_TIMEOUT = 7200  # seconds a store gate waits for rank-0-only or per-ra
 DIST_BIND = "lazy"  # nccl / xccl process group: "lazy" (communicators on first use) | "device" (bound to the rank's device at init; the pipeline stays lazy)
 
 # ===================== KERNELS =====================
+TRAIN_ATTENTION_BACKEND = "preset"
+ALLOW_RESUME_ATTENTION_CHANGE = False
 KERNELS = (
     {}
 )  # op -> backend, e.g. {"attention_varlen": "triton", "lycoris": "torch"}; empty = arch priority

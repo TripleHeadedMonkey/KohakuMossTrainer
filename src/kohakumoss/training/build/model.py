@@ -282,7 +282,8 @@ def build_model(
     apply_param_dtypes(backbone, prec, _ids(trainable), k["OPTIMIZER"] == "adamw16")
     engines.exclude_params(trainable.trainable_params())
     kernels = k["KERNELS"]
-    if engines.weight_stream is not None and engines.weight_stream.bf16_masters:
+    if ((engines.weight_stream is not None and engines.weight_stream.bf16_masters)
+            or k.get("TRAIN_ATTENTION_BACKEND", "preset") != "preset"):
         kernels = {**kernels, "attention_varlen": "eager"}
     backbone.bind_ops(OpSet.resolve(device, prec.compute, kernels))
     reserve = step_reserve(k, plan)

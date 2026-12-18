@@ -78,7 +78,10 @@ class NativeDriver:
             if policy is not None:
                 apply_clean_lr(bundle, policy, state.step)
                 lr_setting = float(bundle.optimizer.param_groups[0]['lr'])
-            out = self.run_group(step, group, count, bundle, state, ema)
+            from kohakumoss_kernels.reference_attention import deterministic_attention_step
+
+            with deterministic_attention_step():
+                out = self.run_group(step, group, count, bundle, state, ema)
             if policy is not None:
                 share, factor = policy.at_step(state.step)
                 out.metrics['clean_end_share'] = share
