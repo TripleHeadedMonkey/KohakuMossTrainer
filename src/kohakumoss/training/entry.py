@@ -458,7 +458,9 @@ def worker(
     )
     log.info(f"training from step {state.step} to {k['STEPS']}")
     try:
-        with bars():
+        from kohakumoss_kernels.reference_attention import training_reference_attention
+        reference = k.get("OPTIMIZER") == "adafactor_bf16_full" and k.get("STREAM") == "swap"
+        with bars(), training_reference_attention(reference):
             driver.run(step, loader, bundle, ema, state)
         if writer is not None:
             writer.close()

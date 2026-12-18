@@ -274,13 +274,17 @@ def build_model(
         training=True,
         trainable_base=full,
         keep_fp32=prec.keep_fp32,
+        bf16_masters=k['OPTIMIZER'] == 'adafactor_bf16_full' and plan.stream == 'swap',
     )
     if auto_rows:
         engines.reports["auto"] = auto_rows
     trainable = build_trainable(k, backbone, prec, device)
     apply_param_dtypes(backbone, prec, _ids(trainable), k["OPTIMIZER"] == "adamw16")
     engines.exclude_params(trainable.trainable_params())
-    backbone.bind_ops(OpSet.resolve(device, prec.compute, k["KERNELS"]))
+    kernels = k["KERNELS"]
+    if engines.weight_stream is not None and engines.weight_stream.bf16_masters:
+        kernels = {**kernels, "attention_varlen": "eager"}
+    backbone.bind_ops(OpSet.resolve(device, prec.compute, kernels))
     reserve = step_reserve(k, plan)
     train_text = k.get('TRAIN_QWEN_TEXT', False)
     encode_knobs = ({**k, 'TEXT_DEVICE': 'cpu', 'BLANK_PRESERVE_WEIGHT': 0.0}

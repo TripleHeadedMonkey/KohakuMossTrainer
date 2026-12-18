@@ -474,12 +474,21 @@ def plan_problems(k: dict, plan: MemoryPlan) -> list[str]:
     if k.get('CAPTION_PRIORITY_SCHEDULE') and plan.fused_step:
         p.append('Caption priority requires an optimizer that updates only after all caption backwards')
     opt = k["OPTIMIZER"]
-    if opt != "adamw" and plan.optim_state != "gpu":
+    factored_swap = opt == "adafactor_bf16_full" and plan.stream == "swap"
+    if factored_swap and not (
+        is_full(k) and plan.optim_state == "stream" and plan.fused_step
+        and k.get("GRAD_ACC") == 1 and k.get("PARALLEL") == "none"
+        and len(k.get("DEVICES", ())) == 1 and not k.get("ENCODE_DEVICES")
+        and plan.compile == "off"
+    ):
+        p.append("BF16 factored swap requires a single GPU, fused step, accumulation 1, "
+                 "host-streamed optimizer states and no separately compiled blocks or encoders")
+    if opt != "adamw" and not factored_swap and plan.optim_state != "gpu":
         p.append(
             f"optim_state={plan.optim_state!r} places AdamW states; OPTIMIZER={opt!r} "
             "keeps its own on the GPU: use optim_state='gpu'"
         )
-    if opt != "adamw" and plan.stream == "swap":
+    if opt != "adamw" and not factored_swap and plan.stream == "swap":
         p.append(
             f"stream='swap' trains blocks with AdamW, not OPTIMIZER={opt!r}: use a "
             "resident profile (e.g. MEMORY_PROFILE='ckpt-resident') or STREAM='off' "

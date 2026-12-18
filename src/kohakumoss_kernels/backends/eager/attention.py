@@ -7,7 +7,7 @@ layout builder, or read back once); see docs/internals/kernel-dev.md.
 import weakref
 
 import torch
-import torch.nn.functional as F
+from kohakumoss_kernels.reference_attention import moss_sdpa
 from torch import Tensor
 
 __all__ = ["attention_varlen"]
@@ -59,7 +59,7 @@ def attention_varlen(
     bounds = host_bounds(cu_seqlens)
     if len(bounds) == 2 and bounds[0] == 0 and bounds[1] == q.shape[0] > 0:
         qs, ks, vs = (t.transpose(0, 1).unsqueeze(0) for t in (q, k, v))
-        o = F.scaled_dot_product_attention(qs, ks, vs, scale=scale)
+        o = moss_sdpa(qs, ks, vs, scale=scale)
         return o.squeeze(0).transpose(0, 1)
     lens = [end - start for start, end in zip(bounds[:-1], bounds[1:])]
     tail = q.shape[0] - bounds[-1]
@@ -71,6 +71,6 @@ def attention_varlen(
             outs.append(torch.zeros_like(qs))
             continue
         qs, ks, vs = (t.transpose(0, 1).unsqueeze(0) for t in (qs, ks, vs))
-        o = F.scaled_dot_product_attention(qs, ks, vs, scale=scale)
+        o = moss_sdpa(qs, ks, vs, scale=scale)
         outs.append(o.squeeze(0).transpose(0, 1))
     return torch.cat(outs)

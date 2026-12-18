@@ -272,6 +272,7 @@ def apply_to_backbone(
     trainable_base: bool = False,
     keep_fp32: tuple[str, ...] = (),
     quant_min_features: int = 256,
+    bf16_masters: bool = False,
 ) -> MemoryEngines:
     """Install quantization, streaming, activation offload and the runner on `backbone`
     (anything exposing `layers` and `set_runner`), on any device: weights end on
@@ -319,6 +320,7 @@ def apply_to_backbone(
             pinned=plan.pinned,
             trainable=trainable,
             dtype=compute_dtype,
+            bf16_masters=bf16_masters,
             **_node_share(trainable and training, len(backbone.layers), device, plan),
         )
         masters = {id(p) for p in engines.weight_stream.params.values()}

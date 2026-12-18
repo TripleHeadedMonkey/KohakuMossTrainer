@@ -651,6 +651,7 @@ def build_checkpoints(
         is_main=is_main,
         rank=rank,
         devices=devices,
+        lazy_trainable=k.get('OPTIMIZER') == 'adafactor_bf16_full' and k.get('STREAM') == 'swap',
         **kw,
     )
 

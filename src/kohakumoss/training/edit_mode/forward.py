@@ -1,6 +1,6 @@
 """Single-sample MOSS edit forward for a Kohaku backbone."""
 import torch
-import torch.nn.functional as F
+from kohakumoss_kernels.reference_attention import moss_sdpa
 from torch.utils.checkpoint import checkpoint
 from dataclasses import dataclass
 
@@ -24,7 +24,7 @@ def _qkv(block, x, positions, bands, slots, seg=None):
 
 def _attend(q, k, v):
     # Tokens, heads, channels -> SDPA's batch, heads, tokens, channels.
-    out = F.scaled_dot_product_attention(q.transpose(0, 1).unsqueeze(0),
+    out = moss_sdpa(q.transpose(0, 1).unsqueeze(0),
             k.transpose(0, 1).unsqueeze(0), v.transpose(0, 1).unsqueeze(0))
     return out.squeeze(0).transpose(0, 1).flatten(1)
 

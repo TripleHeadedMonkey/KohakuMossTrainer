@@ -78,6 +78,7 @@ class WeightStream:
         share: Callable | None = None,
         owners: list[int] | None = None,
         rank: int = 0,
+        bf16_masters: bool = False,
     ):
         if slots < 2:
             raise ValueError("slots must be >= 2")
@@ -86,6 +87,9 @@ class WeightStream:
         self.dm = module(self.device)
         self.pinned = pinned and self.streamed
         self.trainable = trainable
+        if bf16_masters and (not trainable or dtype != torch.bfloat16 or share is not None):
+            raise ValueError("BF16 host masters require single-process trainable BF16 swap")
+        self.bf16_masters = bf16_masters
         self.owners = owners
         self.rank = rank
         self.n = len(blocks)
@@ -226,6 +230,8 @@ class WeightStream:
             if self.trainable:
                 if self.arena is not None:
                     out[name], data = self._shared_pair(w, work)
+                elif self.bf16_masters:
+                    data = out[name] = self._host(w, work)
                 else:
                     out[name], data = self._host(w, work), self._host(w, torch.float32)
                 master = nn.Parameter(data)

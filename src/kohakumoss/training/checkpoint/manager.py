@@ -70,6 +70,7 @@ class CheckpointManager:
         before_save=nothing,
         rank: int = 0,
         devices=(),
+        lazy_trainable: bool = False,
     ):
         self.root = Path(output_dir) / "checkpoints"
         self.snap_root = Path(output_dir) / "ema_snapshots"
@@ -79,6 +80,7 @@ class CheckpointManager:
         self.after_save = nothing
         self.rank = rank
         self.devices = tuple(devices)
+        self.lazy_trainable = lazy_trainable
         self.last_saved = -1
         self._save = CheckpointManager._write if is_main else nothing
         self._clear = self._clear_partial if is_main else nothing
@@ -195,7 +197,7 @@ class CheckpointManager:
     def load(self, path: Path) -> dict:
         """The checkpoint's parts; this rank's RNG is restored, its step generators'
         states returned as `step_rng`."""
-        ckpt = load_checkpoint(path)
+        ckpt = load_checkpoint(path, lazy_trainable=self.lazy_trainable)
         ckpt["step_rng"] = restore_rng(load_rng(path, self.rank), self.devices)
         ckpt["optim_rank"] = load_optim_rank(path, self.rank)
         return ckpt

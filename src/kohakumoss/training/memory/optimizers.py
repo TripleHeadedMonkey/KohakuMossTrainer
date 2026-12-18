@@ -16,6 +16,7 @@ from kohakumoss.memory.apply import (
     attach_grad_offload,
 )
 from kohakumoss.offload.optim.stream_optim import StreamedAdamW
+from kohakumoss.offload.optim.factored_stream import StreamedAdafactor
 from kohakumoss.parallel.ddp import ShardedNorm, sum_block_stats
 from kohakumoss.training.optim.bundle.base import local_grad_norm
 from kohakumoss.training.optim.bundle.build import build_bundle
@@ -350,7 +351,8 @@ def _wire_fused(
 def _attach_blocks(bundle, w: OptimWiring, weight_stream, block_groups, hyper) -> None:
     """StreamedAdamW over the swap blocks, its DDP reduction and the shared-region
     barrier."""
-    blocks = StreamedAdamW(
+    stream_optimizer = StreamedAdafactor if weight_stream.bf16_masters else StreamedAdamW
+    blocks = stream_optimizer(
         weight_stream,
         lr=hyper["lr"],
         betas=hyper["betas"],

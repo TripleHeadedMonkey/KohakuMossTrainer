@@ -19,6 +19,7 @@ import torch
 from safetensors.torch import load_file
 
 from kohakumoss.training.checkpoint.stream import save_stream
+from kohakumoss.training.checkpoint.lazy import LazyCheckpointTensors
 
 _MULTIARRAY = np._core.multiarray if hasattr(np, "_core") else np.core.multiarray
 NUMPY_RNG_GLOBALS = (
@@ -127,12 +128,13 @@ def save_checkpoint(
     return path
 
 
-def load_checkpoint(path: str | Path) -> dict:
+def load_checkpoint(path: str | Path, *, lazy_trainable: bool = False) -> dict:
     """All parts of a checkpoint directory (tensors on CPU)."""
     path = Path(path)
     ema_file = path / "ema.safetensors"
     return {
-        "trainable": load_file(str(path / "trainable.safetensors")),
+        "trainable": (LazyCheckpointTensors(path / "trainable.safetensors") if lazy_trainable
+                      else load_file(str(path / "trainable.safetensors"))),
         "ema": load_file(str(ema_file)) if ema_file.exists() else {},
         "optim": load_pt(path / "optim.pt"),
         "state": json.loads((path / "state.json").read_text()),

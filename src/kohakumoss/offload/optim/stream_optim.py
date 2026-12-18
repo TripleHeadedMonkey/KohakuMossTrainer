@@ -48,6 +48,17 @@ class StreamedAdamW:
 
     handles_decay_to_one = True
 
+    @staticmethod
+    def moment_shapes(shape):
+        return shape, shape
+
+    def slot_state(self, shape):
+        return torch.empty((3, *shape), dtype=torch.float32, device=self.device)
+
+    @staticmethod
+    def update_streamed(master, grad, first, second, step, group, found):
+        fused_adamw(master, grad, first, second, step, group, found)
+
     def __init__(
         self,
         weight_stream: WeightStream,
@@ -96,8 +107,8 @@ class StreamedAdamW:
                 self.dev_state[key] = (m, torch.zeros_like(m), torch.zeros_like(m))
             else:
                 self.moments[key] = tuple(
-                    torch.zeros(master.shape, dtype=torch.float32, pin_memory=pin)
-                    for _ in range(2)
+                    torch.zeros(shape, dtype=torch.float32, pin_memory=pin)
+                    for shape in self.moment_shapes(master.shape)
                 )
         names = [name for _, name in self.keys[0]] if self.keys else []
         shapes = {name: ws.layout[name][0] for name in names}
@@ -105,7 +116,7 @@ class StreamedAdamW:
         # rows: master, m, v (streamed states only; device states live in dev_state)
         self.slots = [
             {
-                name: torch.empty((3, *shape), dtype=torch.float32, device=self.device)
+                name: self.slot_state(shape)
                 for name, shape in shapes.items()
             }
             for _ in range(0 if device_states else self.n_slots)
@@ -270,7 +281,7 @@ class StreamedAdamW:
     def _apply_streamed(self, key, slot, g, step, group, found, weight):
         buf = self.slots[slot][key[1]]
         master, m, v = buf[0], buf[1], buf[2]
-        fused_adamw(master, g, m, v, step, group, found)
+        self.update_streamed(master, g, m, v, step, group, found)
         weight.copy_(master)
         host_m, host_v = self.moments[key]
         pairs = [
