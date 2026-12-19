@@ -57,6 +57,12 @@ any backend failures recorded by earlier runs, and what is missing (packages, a 
 torch, the C++ build tools) with the command that fixes it
 ([install.md](install.md#the-doctor)).
 
+### Intel Arc: reference-conditioned MOSS Base Edit LoRA
+
+The companion [THM Kohaku Toolkit Intel XPU guide](https://github.com/TripleHeadedMonkey/THM-Kohaku-Toolkit/blob/main/docs/INTEL_XPU.md) describes the experimental Base Edit LoRA path using this native trainer. Its Intel Arc A380 (6 GB) reference test uses Windows build 19045, driver 32.0.101.9261 and PyTorch 2.14.1+xpu. The 128 px rank-4 BF16 LoRA recipe uses two ordered references per target, frozen CPU text conditioning, eager PyTorch kernels, a two-block ring and host-memory offload. It does not require a separate A380-specific trainer fork.
+
+A matched synthetic run on that card measured 9.03 seconds per warm update for ordinary Base LoRA and 12.59 seconds for two-reference Base Edit LoRA (median of steps 3-7; seven finite steps per mode and no skips). The Toolkit guide contains the recipe, startup/memory caveats, and feedback link. This does not qualify SFT Edit, higher resolutions, previews, or Edit full fine-tuning.
+
 ## Compiler setup
 
 The Build Tools install is the whole user-side setup; the kernels configure the compiler
